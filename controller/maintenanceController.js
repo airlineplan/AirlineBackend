@@ -2067,7 +2067,7 @@ exports.getMaintenanceDashboard = async (req, res) => {
                 Utilisation.find(utilFilter).sort({ date: -1, updatedAt: -1, createdAt: -1 }).lean(),
                 MaintenanceReset.find(resetFilter).sort({ date: -1, updatedAt: -1, createdAt: -1 }).lean(),
                 Fleet.find(fleetFilter).select("sn titled regn category").lean(),
-                Fleet.find(allFleetFilter).select("sn titled regn category").lean(),
+                Fleet.find(allFleetFilter).select("sn titled regn category entry exit").lean(),
                 UtilisationAssumption.find({ userId: String(userId) }).lean(),
             ]);
 
@@ -2128,6 +2128,9 @@ exports.getMaintenanceDashboard = async (req, res) => {
             const fleetSerials = new Set(allFleetAssets.map(asset => normalizeAssetIdentity(asset.sn)));
             const rowSourceEntries = Array.from(rowSourcesByKey.entries()).filter(([, row]) => {
                 const parent = normalizeAssetIdentity(row.msnEsn), sn = normalizeAssetIdentity(row.snBn);
+                const asset = allFleetAssets.find(item => normalizeAssetIdentity(item.sn) === sn);
+                if (asset && ((asset.entry && moment.utc(asset.entry).isAfter(selectedDateMoment, "day"))
+                    || (asset.exit && moment.utc(asset.exit).isBefore(selectedDateMoment, "day")))) return false;
                 return !fleetSerials.size || !parent || parent !== sn || fleetSerials.has(sn);
             });
 
@@ -2136,23 +2139,24 @@ exports.getMaintenanceDashboard = async (req, res) => {
                 const resetRecordsForKey = resetRecordsByKey.get(utilKey) || [];
                 const record = resetRecordsForKey.find(reset =>
                     moment.utc(reset.date).isSameOrBefore(selectedDateMoment)
-                ) || util;
+                );
                 const exactResetRecord = resetRecordsForKey.find(reset =>
                     isSameUtcDay(reset.date, selectedDateMoment)
                 );
-                const sourceRecord = exactResetRecord || record || util;
-                return { utilKey, util, exactResetRecord, sourceRecord };
+                const sourceRecord = exactResetRecord || record || resetRecordsForKey.at(-1) || util;
+                const baselineAvailable = Boolean(record || (!resetRecordsForKey.length && util));
+                return { utilKey, util, exactResetRecord, sourceRecord, baselineAvailable };
             }).filter(plan => plan.sourceRecord);
             const dashboardUsageResolver = await createMaintenanceDashboardUsageResolver({
                 userId,
-                resets: rowPlans.map(({ sourceRecord }) => sourceRecord),
+                resets: rowPlans.filter(plan => plan.baselineAvailable).map(({ sourceRecord }) => sourceRecord),
                 selectedDate: selectedDateMoment,
                 assumptions: utilisationAssumptions
             });
 
-            const rows = await Promise.all(rowPlans.map(async ({ utilKey, util, exactResetRecord, sourceRecord }) => {
+            const rows = await Promise.all(rowPlans.map(async ({ utilKey, util, exactResetRecord, sourceRecord, baselineAvailable }) => {
                 const savedResetDate = sourceRecord?.date ? moment.utc(sourceRecord.date).format("YYYY-MM-DD") : "";
-                const computedMetricSource = sourceRecord
+                const computedMetricSource = baselineAvailable && sourceRecord
                     ? await buildMaintenanceStatusFromReset({
                         userId,
                         reset: sourceRecord,
@@ -2161,10 +2165,10 @@ exports.getMaintenanceDashboard = async (req, res) => {
                         usageResolver: dashboardUsageResolver
                     })
                     : null;
-                const metricSource = exactResetRecord
+                const metricSource = baselineAvailable ? (exactResetRecord
                     || util
                     || computedMetricSource
-                    || sourceRecord;
+                    || sourceRecord) : {};
 
                 return {
                     id: sourceRecord?._id,
@@ -2179,15 +2183,17 @@ exports.getMaintenanceDashboard = async (req, res) => {
                     asOnDate: selectedDate,
                     resetDate: savedResetDate,
                     timeMetric: sourceRecord?.timeMetric || "BH",
-                    tsn: metricSource?.tsn ?? sourceRecord?.tsn ?? "",
-                    csn: metricSource?.csn ?? sourceRecord?.csn ?? "",
-                    dsn: metricSource?.dsn ?? sourceRecord?.dsn ?? "",
-                    tso: metricSource?.tsoTsr ?? sourceRecord?.tsoTsr ?? "",
-                    cso: metricSource?.csoCsr ?? sourceRecord?.csoCsr ?? "",
-                    dso: metricSource?.dsoDsr ?? sourceRecord?.dsoDsr ?? "",
-                    tsr: metricSource?.tsRplmt ?? sourceRecord?.tsRplmt ?? "",
-                    csr: metricSource?.csRplmt ?? sourceRecord?.csRplmt ?? "",
-                    dsr: metricSource?.dsRplmt ?? sourceRecord?.dsRplmt ?? "",
+                    baselineAvailable,
+                    statusMessage: baselineAvailable ? "" : `Counters unavailable before the first baseline on ${savedResetDate}.`,
+                    tsn: metricSource?.tsn ?? "",
+                    csn: metricSource?.csn ?? "",
+                    dsn: metricSource?.dsn ?? "",
+                    tso: metricSource?.tsoTsr ?? "",
+                    cso: metricSource?.csoCsr ?? "",
+                    dso: metricSource?.dsoDsr ?? "",
+                    tsr: metricSource?.tsRplmt ?? "",
+                    csr: metricSource?.csRplmt ?? "",
+                    dsr: metricSource?.dsRplmt ?? "",
                     allDisplay: ""
                 };
             }));

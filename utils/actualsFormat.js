@@ -27,10 +27,11 @@ function parseActualRows(rawRows) {
       depStn: String(cells.depstn ?? "").trim().toUpperCase(), arrStn: String(cells.arrstn ?? "").trim().toUpperCase(),
       acft: String(cells.acft ?? "").trim().toUpperCase(), std: parseTime(cells.atdlt ?? cells.atd), sta: parseTime(cells.atalt ?? cells.ata),
       bt: parseTime(cells.bt, true), ft: cells.ft == null || cells.ft === "" ? null : parseTime(cells.ft, true),
-      domIntl: String(cells.domintl ?? "").trim().toLowerCase(), rotationNumber: String(cells.rotation ?? "").trim(),
+      domIntl: String(cells.domintl ?? "").trim().toLowerCase(), rotationNumber: String(cells.rotation ?? cells.rotationnumber ?? "").trim(),
     };
     if (!date) reasons.push("Invalid or missing Date");
-    for (const field of ["flight", "depStn", "arrStn", "acft", "std", "sta", "bt"]) if (!row[field]) reasons.push(`Invalid or missing ${field}`);
+    for (const field of ["flight", "depStn", "arrStn", "std", "sta", "bt"]) if (!row[field]) reasons.push(`Invalid or missing ${field}`);
+    if (!row.acft) reasons.push("ACFT is blank. Enter the aircraft registration.");
     if (cells.ft != null && cells.ft !== "" && !row.ft) reasons.push("Invalid FT");
     for (const [field, header] of [["seats", "seats"], ["CargoCapT", "cargocap"], ["pax", "pax"], ["CargoT", "cargot"]]) {
       const value = cells[header];

@@ -24,6 +24,7 @@ const Connections = require("../model/connectionSchema");
 const CostConfig = require("../model/costConfigSchema");
 const { normalizeCostConfig, computeCategoryFlightCostsBatch: computeFlightCostsBatch } = require("../utils/costLogic");
 const { categoryFilter, normalizeCategory } = require("../utils/flightCategory");
+const { withActualsReferenceData } = require("../utils/actualsReferenceData");
 const { COST_COMPONENTS, COST_PERSIST_FIELDS } = require("../utils/costFields");
 const { buildMaintenanceReserveContext } = require("../utils/maintenanceReserveContext");
 const { purgeStaleAssignmentsForUser, revalidateAssignmentsForUser } = require("../utils/assignmentSync");
@@ -403,6 +404,7 @@ const downloadExpenses = async (req, res) => {
   try {
     const userId = req.user.id;
     const costConfig = normalizeCostConfig(await CostConfig.findOne({ userId }).lean() || {});
+    const actualTimes = normalizeCategory(req.query.category) !== "Planned";
     const workbook = new exceljs.stream.xlsx.WorkbookWriter({
       stream: res,
       useSharedStrings: true, // Reduce memory footprint
@@ -418,10 +420,10 @@ const downloadExpenses = async (req, res) => {
       { header: "Day", key: "day" },
       { header: "Flight #.", key: "flight" },
       { header: "Dep Stn", key: "depStn" },
-      { header: "STD(LT).", key: "std" },
+      { header: actualTimes ? "ATD(LT)." : "STD(LT).", key: "std" },
       { header: "BT", key: "bt" },
       { header: "FT", key: "ft" },             // NEW: FT inserted between BT and STA
-      { header: "STA(LT)", key: "sta" },
+      { header: actualTimes ? "ATA(LT)" : "STA(LT)", key: "sta" },
       { header: "Arr Stn.", key: "arrStn" },
       { header: "Sector.", key: "sector" },
       { header: "ACFT", key: "acftType" },
@@ -487,6 +489,7 @@ const downloadExpenses = async (req, res) => {
       { header: "Remarks 1", key: "remarks1" },
       { header: "Remarks 2", key: "remarks2" },
       { header: "Rotations #", key: "rotationNumber" },
+      { header: "Data warnings", key: "importWarnings" },
     ];
 
     // Set response headers for download
@@ -505,24 +508,25 @@ const downloadExpenses = async (req, res) => {
     const mrContext = await buildMaintenanceReserveContext(userId, products);
     const enrichedProducts = computeFlightCostsBatch(products, { ...costConfig, ...mrContext });
 
-    for (const excelProduct of enrichedProducts) {
+    for (const excelProduct of enrichedProducts.map(withActualsReferenceData)) {
       const row = {
         s_no: count,
         ...excelProduct,
         date: excelProduct.date ? new Date(excelProduct.date).toISOString().split("T")[0] : "",
         ft: excelProduct.ft || "",
-        acftType: excelProduct.acftType || "",
+        acftType: excelProduct.aircraft?.registration || excelProduct.acftType || "",
+        importWarnings: (excelProduct.importWarnings || []).join("; "),
         bh: excelProduct.bh ? parseFloat(excelProduct.bh) : 0,
         fh: excelProduct.fh ? parseFloat(excelProduct.fh) : 0,
         seats: parseFloat(excelProduct.seats) || 0,
         CargoCapT: parseFloat(excelProduct.CargoCapT) || 0,
-        dist: parseFloat(excelProduct.dist) || 0,
+        dist: excelProduct.dist == null ? null : Number(excelProduct.dist),
         pax: parseInt(excelProduct.pax, 10) || 0,
         CargoT: parseFloat(excelProduct.CargoT) || 0,
-        ask: parseInt(excelProduct.ask, 10) || 0,
-        rsk: parseInt(excelProduct.rsk, 10) || 0,
-        cargoAtk: parseInt(excelProduct.cargoAtk, 10) || 0,
-        cargoRtk: parseInt(excelProduct.cargoRtk, 10) || 0,
+        ask: excelProduct.ask == null ? null : Number(excelProduct.ask),
+        rsk: excelProduct.rsk == null ? null : Number(excelProduct.rsk),
+        cargoAtk: excelProduct.cargoAtk == null ? null : Number(excelProduct.cargoAtk),
+        cargoRtk: excelProduct.cargoRtk == null ? null : Number(excelProduct.cargoRtk),
       };
 
       worksheet.addRow(row).commit();
@@ -919,7 +923,7 @@ const getConnections = async (req, res) => {
 };
 const LIST_PAGE_FLIGHT_FIELDS = [
   "date", "day", "flight", "depStn", "arrStn", "sector", "variant", "acftType", "rotationNumber",
-  "std", "sta", "bt", "domIntl", "userTag1", "userTag2", "category",
+  "std", "sta", "bt", "domIntl", "userTag1", "userTag2", "category", "importWarnings", "aircraft.registration",
   "fh", "bh", "seats", "pax", "dist", "ask", "rsk", "rpk", "cargoAtk", "cargoRtk", "CargoCapT", "CargoT",
 ].join(" ");
 
@@ -979,7 +983,7 @@ const getListPageData = async (req, res) => {
       .lean();
 
     return res.json({
-      flights: flights || []
+      flights: (flights || []).map(withActualsReferenceData)
     });
 
   } catch (error) {
@@ -1037,6 +1041,7 @@ const getViewData = async (req, res) => {
       return res.json({
         success: true,
         timeline: { from: startDate, to: endDate },
+        stations: [],
         rows: []
       });
     }
@@ -1174,6 +1179,7 @@ const getViewData = async (req, res) => {
     res.json({
       success: true,
       timeline: { from: startDate, to: endDate },
+      stations: [...new Set(weekFlights.flatMap(flight => [flight.depStn, flight.arrStn]).filter(Boolean))].sort(),
       rows
     });
 

@@ -23,6 +23,7 @@ const flightSchema = new mongoose.Schema(
     },
     pairId: { type: String },
     actualUploadId: { type: String },
+    importWarnings: [{ type: String }],
     invoiceId: { type: String },
     sourceSerialNo: { type: Number },
     depStn: { type: String },

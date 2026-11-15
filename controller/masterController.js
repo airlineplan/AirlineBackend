@@ -96,7 +96,7 @@ const getMasterWeeks = async (req, res) => {
 
     const result = await Flights.aggregate([
       {
-        $match: { userId: userId }
+        $match: { userId: userId, category: { $in: ["Planned", "Actual", null] } }
       },
       {
         $group: {

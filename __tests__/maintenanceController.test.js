@@ -2571,7 +2571,7 @@ test("maintenance dashboard shows the exact reset-day metrics when viewing the r
   assert.equal(res.body.data.maintenanceData[0].dsn, 200);
 });
 
-test("maintenance dashboard shows backfilled status before the reset date", async () => {
+test("maintenance dashboard marks legacy backfilled counters unavailable before the first baseline", async () => {
   const viewDate = utcDate(2026, 4, 10);
   const resetDate = utcDate(2026, 4, 20);
 
@@ -2620,8 +2620,9 @@ test("maintenance dashboard shows backfilled status before the reset date", asyn
   assert.equal(res.body.data.maintenanceData[0].msnEsn, "5340");
   assert.equal(res.body.data.maintenanceData[0].asOnDate, "2026-04-10");
   assert.equal(res.body.data.maintenanceData[0].savedResetDate, "2026-04-20");
-  assert.equal(res.body.data.maintenanceData[0].tsn, 2000);
-  assert.equal(res.body.data.maintenanceData[0].dsn, 191);
+  assert.equal(res.body.data.maintenanceData[0].baselineAvailable, false);
+  assert.equal(res.body.data.maintenanceData[0].tsn, "");
+  assert.equal(res.body.data.maintenanceData[0].dsn, "");
 });
 
 test("maintenance dashboard can seed a pre-reset row from a future reset inside the planning window", async () => {

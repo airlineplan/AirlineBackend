@@ -2275,17 +2275,27 @@ const generateMaintenanceReserveScheduleWithContributions = (
       }
 
       const driver = normalizeMetric(row.driver || setting.driver);
-      const matchedFlights = getFlightsForReserveScheduleRow(flights, setting, row, aircraftOnwing);
+      let matchedFlights = getFlightsForReserveScheduleRow(flights, setting, row, aircraftOnwing);
       let rate = getEscalatedReserveRate(setting, row.date);
       if (setting.setRateType === "SM") {
         const period = getPreviousUtilisationPeriod(row.date, setting.asOnDate);
         const dateKey = toDayKey(period.to);
         const timeline = config.ctdByEsn instanceof Map ? config.ctdByEsn.get(setting.sn) : config.ctdByEsn?.[setting.sn];
-        const ctd = timeline instanceof Map ? timeline.get(dateKey) : timeline?.[dateKey];
+        const entries = timeline instanceof Map ? [...timeline] : Object.entries(timeline || {});
+        const effectiveSetting = entries.filter(([date, value]) => value && date >= toDayKey(period.from) && date <= dateKey)
+          .sort(([a], [b]) => a.localeCompare(b)).at(-1);
+        if (effectiveSetting) {
+          const inServiceDates = new Map(entries);
+          matchedFlights = matchedFlights.filter(flight => !inServiceDates.has(toDayKey(flight.date)) || inServiceDates.get(toDayKey(flight.date)) != null);
+        }
+        const ctd = effectiveSetting?.[1];
         const matrix = config.severityMatrices instanceof Map ? config.severityMatrices.get(normalize(setting.mrAccId)) : config.severityMatrices?.[normalize(setting.mrAccId)];
-        row.smDetail = lookupSeverityRate(matrix, ctd || { condition: "Normal", thrust: 0, derate: 0 },
+        row.smDetail = lookupSeverityRate(matrix, ctd,
           matchedFlights.reduce((sum, flight) => sum + toNumber(flight.fh), 0), matchedFlights.length);
-        rate = round2(row.smDetail.baseRate * getEscalationFactor(setting, row.date));
+        row.smDetail.effectiveDate = effectiveSetting?.[0] || null;
+        row.smDetail.escalationFactor = getEscalationFactor(setting, row.date);
+        rate = round2(row.smDetail.baseRate * row.smDetail.escalationFactor);
+        row.smDetail.finalRate = rate;
       }
       const driverValue = driver === "MONTH"
         ? getExactExampleMonthlyFactor(
@@ -2297,8 +2307,11 @@ const generateMaintenanceReserveScheduleWithContributions = (
             setting.asOnDate,
             setting.endDate
           )
-        : round2(matchedFlights.reduce((sum, flight) => sum + getMaintenanceReserveDriverValue(driver, flight), 0));
-      const generatedContribution = round2(rate * driverValue);
+        : matchedFlights.reduce((sum, flight) => sum + getMaintenanceReserveDriverValue(driver, flight), 0);
+      // Sum the same currency-rounded flight charges used by Cost reporting.
+      // Keep the duration driver exact through pricing.
+      const generatedContribution = driver === "MONTH" ? round2(rate * driverValue)
+        : round2(matchedFlights.reduce((sum, flight) => sum + round2(rate * getMaintenanceReserveDriverValue(driver, flight)), 0));
       row.generatedRate = rate;
       row.generatedDriverValue = driverValue;
       row.generatedContribution = generatedContribution;
@@ -2358,6 +2371,9 @@ const resolveMaintenanceReserveRate = (flight, config = {}) => {
 
   settingsMatches.forEach((setting) => {
     const schedule = findScheduleRowForSetting(setting, scheduleRows, rateDate, snList);
+    if (setting.setRateType === "SM" && schedule?.smDetail?.effectiveDate
+      && toDayKey(flightDate) > schedule.smDetail.effectiveDate) return;
+    if (schedule?.smDetail?.warning) warnings.push(`MR account ${setting.mrAccId}: ${schedule.smDetail.warning}`);
     const driver = normalizeMetric(schedule?.driver || setting?.driver);
     const scheduleRate = toNumber(schedule?.invoiceLocked && flight.category !== "Invoiced" ? schedule.generatedRate : schedule?.rate);
     const rate = schedule && (schedule.invoiceLocked || setting.setRateType === "SM") ? scheduleRate

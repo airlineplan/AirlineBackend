@@ -23,16 +23,20 @@ function validateMatrix(input = {}) {
   return { columns, rows };
 }
 function lookupSeverityRate(matrix, ctd, hours, departures) {
-  const detail = { ...ctd, hc: departures > 0 ? round2(hours / departures) : null, hcLower: null, hcHigher: null, baseRate: 0 };
-  if (!matrix || !ctd || departures <= 0) return detail;
+  const detail = { ...ctd, hours, departures, hc: departures > 0 ? round2(hours / departures) : null, hcLower: null, hcHigher: null, baseRate: 0 };
+  if (departures <= 0) return detail;
+  if (!matrix || !ctd) return { ...detail, warning: !matrix ? "Severity Matrix is missing." : "Engine operating settings are unavailable during this utilisation period." };
   const column = matrix.columns.findIndex((item) => item.condition.trim().toUpperCase() === ctd.condition.trim().toUpperCase()
     && Number(item.thrust) === Number(ctd.thrust) && Math.abs(Number(item.derate) - Number(ctd.derate)) < 0.001);
-  if (column < 0) return detail;
+  if (column < 0) return { ...detail, warning: "No Severity Matrix column matches Condition, Thrust and Derate." };
   const sorted = [...matrix.rows].sort((a, b) => a.hc - b.hc);
   const lower = [...sorted].reverse().find((row) => row.hc <= detail.hc);
   const higher = sorted.find((row) => row.hc >= detail.hc);
   detail.hcLower = lower?.hc ?? null;
   detail.hcHigher = higher?.hc ?? null;
+  detail.lowerRate = lower?.rates[column] ?? null;
+  detail.higherRate = higher?.rates[column] ?? null;
+  detail.column = column;
   detail.baseRate = round2(lower && higher ? (lower.rates[column] + higher.rates[column]) / 2 : (lower || higher)?.rates[column] || 0);
   return detail;
 }

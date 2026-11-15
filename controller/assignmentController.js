@@ -263,18 +263,18 @@ exports.getWeeklyAssignments = async (req, res) => {
 
         const flights = await findByFlightNumbers(
             Flight,
-            { userId, date: { $gte: startDate, $lte: endDate } },
+            { userId, category: { $in: ["Planned", "Actual", null] }, date: { $gte: startDate, $lte: endDate } },
             flightNumbers,
-            "date flight"
+            "date flight category"
         );
 
         const activeFlightKeys = new Set(flights.map((flight) => (
-            `${moment.utc(flight.date).format("YYYY-MM-DD")}_${String(flight.flight || "").trim().toUpperCase()}`
+            `${moment.utc(flight.date).format("YYYY-MM-DD")}_${String(flight.flight || "").trim().toUpperCase()}_${flight.category === "Actual" ? "ACTUALS" : "PLANNED"}`
         )));
 
         const currentAssignments = assignments.filter((assignment) => {
             const key = `${moment.utc(assignment.date).format("YYYY-MM-DD")}_${String(assignment.flightNumber || "").trim().toUpperCase()}`;
-            return activeFlightKeys.has(key);
+            return activeFlightKeys.has(`${key}_${assignment.source || "PLANNED"}`);
         });
 
         res.status(200).json({ data: currentAssignments });

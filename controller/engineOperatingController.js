@@ -7,7 +7,7 @@ const { validateCtdValue } = require("../utils/ctdValidation");
 const moment = require("moment");
 const key = (date) => moment.utc(date).format("YYYY-MM-DD");
 async function masterRange(userId) {
-  const rows = await Flight.aggregate([{ $match: { userId } }, { $group: { _id: null, min: { $min: "$date" }, max: { $max: "$date" } } }]);
+  const rows = await Flight.aggregate([{ $match: { userId, category: { $in: ["Planned", "Actual", null] } } }, { $group: { _id: null, min: { $min: "$date" }, max: { $max: "$date" } } }]);
   return rows[0] ? { min: key(rows[0].min), max: key(rows[0].max) } : { min: null, max: null };
 }
 exports.get = async (req, res) => {
@@ -20,15 +20,20 @@ exports.get = async (req, res) => {
     const page = Math.max(1, Number(req.query.page) || 1), limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
     const selected = filtered.slice((page - 1) * limit, page * limit);
     const start = moment.utc(req.query.from || dateRange.min);
-    const end = req.query.to ? moment.utc(req.query.to) : moment.min(moment.utc(dateRange.max), start.clone().add(364, "days"));
+    const monthly = req.query.periodicity === "monthly";
+    const end = req.query.to ? moment.utc(req.query.to) : monthly ? moment.utc(dateRange.max) : moment.min(moment.utc(dateRange.max), start.clone().add(364, "days"));
     if ((req.query.from && !start.isValid()) || (req.query.to && !end.isValid())) return res.status(400).json({ message: "Invalid date window." });
     const dates = [];
     if (dateRange.min && dateRange.max) {
       start.startOf("day");
       const cursor = moment.max(start, moment.utc(dateRange.min));
       const last = moment.min(end, moment.utc(dateRange.max));
-      if (last.diff(cursor, "days") > 730) return res.status(400).json({ message: "Request a window of at most 731 dates." });
-      for (; cursor.isSameOrBefore(last, "day"); cursor.add(1, "day")) dates.push(key(cursor));
+      if (!monthly && last.diff(cursor, "days") > 730) return res.status(400).json({ message: "Request a window of at most 731 dates." });
+      if (monthly) {
+        for (cursor.endOf("month"); cursor.isSameOrBefore(last.clone().endOf("month"), "day"); cursor.add(1, "month").endOf("month")) dates.push(key(cursor));
+      } else {
+        for (; cursor.isSameOrBefore(last, "day"); cursor.add(1, "day")) dates.push(key(cursor));
+      }
     }
     const [points, matrices] = await Promise.all([
       Setting.find({ userId, esn: { $in: selected.map((engine) => engine.sn) } }).sort({ effectiveDate: 1 }).lean(),
@@ -40,7 +45,9 @@ exports.get = async (req, res) => {
         const changePoints = points.filter((point) => point.esn === engine.sn);
         const values = { condition: {}, thrust: {}, derate: {} };
         dates.forEach((date) => {
-          const ctd = resolveCtd(changePoints, date, engine.entry, engine.exit);
+          const effective = monthly ? [date, dateRange.max, engine.exit && key(engine.exit)].filter(Boolean).sort()[0] : date;
+          const activeMonth = !monthly || effective >= moment.utc(date).startOf("month").format("YYYY-MM-DD");
+          const ctd = activeMonth ? resolveCtd(changePoints, effective, engine.entry, engine.exit) : null;
           Object.keys(values).forEach((metric) => { values[metric][date] = ctd?.[metric] ?? null; });
         });
         return { esn: engine.sn, type: engine.type, variant: engine.variant, titled: engine.titled, entry: engine.entry, exit: engine.exit, values, changePoints };
