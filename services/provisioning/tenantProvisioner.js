@@ -185,6 +185,7 @@ const provisionTenant = async (tenantId, options = {}) => {
     const aws = await launchTenantInstance({
       tenant,
       mongoUri: atlas.mongoUri,
+      mongoDatabaseName: atlas.databaseName,
       tenantJwtSecret,
       tenantBootstrapSecret,
       log,

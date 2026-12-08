@@ -5,6 +5,10 @@ const User = require("../../model/userSchema");
 const Station = require("../../model/stationSchema");
 const Sector = require("../../model/sectorSchema");
 const Data = require("../../model/dataSchema");
+const Fleet = require("../../model/fleet");
+const Flight = require("../../model/flight");
+const Reset = require("../../model/maintenanceReset");
+const Assignment = require("../../model/assignment");
 const { startMongoTestServer } = require("./mongoTestServer");
 
 const testSecret = "schedule-tests-local-synthetic-secret";
@@ -66,8 +70,31 @@ async function setFlightCapacity(userId, flightNumber, configuration) {
 
 module.exports = { flight, setFlightCapacity, startScheduleTestApp };
 
+async function seedMaintenanceStatusBrowserFixture(userId) {
+  const aircraft = { msn: 6111, registration: "VT-HST" };
+  await Promise.all([
+    Fleet.create({ userId, sn: "6111", regn: "VT-HST", category: "Aircraft", type: "A320" }),
+    Reset.create({ userId, date: "2026-12-03", msnEsn: "6111", pn: "A320", snBn: "6111", tsn: 100, csn: 50, dsn: 20, tsoTsr: 10, timeMetric: "FH" }),
+    Flight.insertMany([1, 2, 3, 4].map(day => ({
+      userId, date: `2026-12-0${day}`, aircraft, category: "Actual", flight: `HS0${day}`, fh: day,
+    }))),
+    Assignment.create({ userId, date: "2026-12-04", aircraft, source: "ACTUALS", flightNumber: "HS04", metrics: { flightHours: 4, cycles: 1 } }),
+  ]);
+}
+
 if (require.main === module) {
-  startScheduleTestApp().then((fixture) => {
+  startScheduleTestApp().then(async (fixture) => {
+    try {
+      if (process.env.MR_BROWSER_FIXTURE === "1") {
+        await require("./maintenanceReserveFixture").seedMaintenanceReserveFixture(fixture.userId);
+      }
+      if (process.env.MAINTENANCE_STATUS_BROWSER_FIXTURE === "1") {
+        await seedMaintenanceStatusBrowserFixture(fixture.userId);
+      }
+    } catch (error) {
+      await fixture.close();
+      throw error;
+    }
     process.send({ baseURL: fixture.baseURL, token: fixture.token });
     process.on("message", async (message) => {
       if (message === "close") {

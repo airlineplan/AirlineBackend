@@ -105,7 +105,7 @@ CrewOtherDutySchema.index({ userId: 1, crewMemberId: 1, startDateTime: 1 });
 
 const CrewDutySettingsSchema = new Schema(
   {
-    ...commonUserField,
+    userId: { type: String, required: true, unique: true },
     restThresholdMinutes: { type: Number, required: true, default: 420, min: 0 },
     breakThresholdMinutes: { type: Number, required: true, default: 180, min: 0 },
     preflightNewFdpMinutes: { type: Number, required: true, default: 90, min: 0 },
@@ -114,11 +114,9 @@ const CrewDutySettingsSchema = new Schema(
   },
   { timestamps: true }
 );
-CrewDutySettingsSchema.index({ userId: 1 }, { unique: true });
-
 const CrewPositioningSettingsSchema = new Schema(
   {
-    ...commonUserField,
+    userId: { type: String, required: true, unique: true },
     returnToBaseAfterFdpEnabled: { type: Boolean, default: true },
     hotacCutoffEnabled: { type: Boolean, default: false },
     hotacCutoffLocalTime: { type: String, default: "20:00" },
@@ -128,8 +126,6 @@ const CrewPositioningSettingsSchema = new Schema(
   },
   { timestamps: true }
 );
-CrewPositioningSettingsSchema.index({ userId: 1 }, { unique: true });
-
 const CrewUtilisationTargetSchema = new Schema(
   {
     ...commonUserField,

@@ -204,10 +204,10 @@ const createGoDaddyRecord = async ({ subdomain, ipAddress }) => {
   });
 };
 
-const launchTenantInstance = async ({ tenant, mongoUri, tenantJwtSecret, tenantBootstrapSecret, log }) => {
+const launchTenantInstance = async ({ tenant, mongoUri, mongoDatabaseName, tenantJwtSecret, tenantBootstrapSecret, log }) => {
   const region = tenant.aws.region || process.env.AWS_REGION || "ap-south-1";
   const client = new EC2Client({ region });
-  const userData = Buffer.from(buildTenantUserData({ tenant, mongoUri, tenantJwtSecret, tenantBootstrapSecret })).toString("base64");
+  const userData = Buffer.from(buildTenantUserData({ tenant, mongoUri, mongoDatabaseName, tenantJwtSecret, tenantBootstrapSecret })).toString("base64");
 
   const command = new RunInstancesCommand({
     ImageId: requireEnv("AWS_AMI_ID"),
@@ -249,7 +249,7 @@ const launchTenantInstance = async ({ tenant, mongoUri, tenantJwtSecret, tenantB
   throw new Error("EC2 instance did not become ready within the polling window");
 };
 
-const buildTenantUserData = ({ tenant, mongoUri, tenantJwtSecret, tenantBootstrapSecret }) => {
+const buildTenantUserData = ({ tenant, mongoUri, mongoDatabaseName, tenantJwtSecret, tenantBootstrapSecret }) => {
   const repoUrl = requireEnv("APP_REPO_URL");
   const repoBranch = process.env.APP_REPO_BRANCH || "main";
   const appDir = "/opt/airlineplan";
@@ -267,6 +267,7 @@ rm -rf ${appDir}
 git clone --branch ${repoBranch} ${repoUrl} ${appDir}
 cat > ${appDir}/AirlineBackend/.env <<'ENV'
 MONGO_URI=${mongoUri}
+MONGO_DB_NAME=${mongoDatabaseName}
 NODE_DNS_SERVERS=${process.env.NODE_DNS_SERVERS || "1.1.1.1,8.8.8.8"}
 JWT_SECRET=${tenantJwtSecret}
 TENANT_BOOTSTRAP_SECRET=${tenantBootstrapSecret}

@@ -530,7 +530,7 @@ test("maintenance compute falls back to assumptions for alphanumeric spare asset
   assert.equal(day2Util?.dsn, 11);
 });
 
-test("maintenance dashboard shows computed status before and after reset date", async () => {
+test("maintenance dashboard reconstructs lifetime status before reset and retains the saved post-reset status", async () => {
   const day1 = utcDate(2026, 5, 1);
   const day2 = utcDate(2026, 5, 2);
   const resetDate = utcDate(2026, 5, 3);
@@ -543,6 +543,9 @@ test("maintenance dashboard shows computed status before and after reset date", 
     entry: day1,
     exit: utcDate(2026, 5, 31),
   });
+  await RotableMovement.create({
+    userId: USER_ID, date: day1, msn: "5961", pn: "U92", installedSN: "805",
+  });
 
   for (const date of [day1, day2, resetDate, day4]) {
     await seedAssignment({
@@ -553,6 +556,8 @@ test("maintenance dashboard shows computed status before and after reset date", 
       bh: 2.5,
     });
   }
+  await Assignment.updateMany({ userId: USER_ID }, { $set: { source: "ACTUALS" } });
+  await Flight.updateMany({ userId: USER_ID }, { $set: { category: "Actual", aircraft: { msn: 5961, registration: "VT-MAY" } } });
 
   await MaintenanceReset.create({
     userId: USER_ID,
@@ -613,23 +618,14 @@ test("maintenance dashboard shows computed status before and after reset date", 
   assert.equal(previous.tsn, 297.5);
   assert.equal(previous.csn, 299);
   assert.equal(previous.dsn, 299);
-  assert.equal(previous.tso, 197.5);
-  assert.equal(previous.cso, 199);
-  assert.equal(previous.dso, 199);
-  assert.equal(previous.tsr, 97.5);
-  assert.equal(previous.csr, 99);
-  assert.equal(previous.dsr, 99);
+  for (const key of ["tso", "cso", "dso", "tsr", "csr", "dsr"]) assert.equal(previous[key], "");
+  assert.equal(previous.statusSource, "historical");
 
   assert.equal(nextRes.statusCode, 200);
-  assert.equal(next.tsn, 302.5);
-  assert.equal(next.csn, 301);
-  assert.equal(next.dsn, 301);
-  assert.equal(next.tso, 202.5);
-  assert.equal(next.cso, 201);
-  assert.equal(next.dso, 201);
-  assert.equal(next.tsr, 102.5);
-  assert.equal(next.csr, 101);
-  assert.equal(next.dsr, 101);
+  assert.deepEqual(
+    [next.tsn, next.csn, next.dsn, next.tso, next.cso, next.dso, next.tsr, next.csr, next.dsr],
+    [300, 302, 302, 200, 202, 202, 100, 102, 102]
+  );
 });
 
 test("maintenance dashboard uses flight utilisation when assignments do not embed metrics", async () => {
@@ -649,6 +645,9 @@ test("maintenance dashboard uses flight utilisation when assignments do not embe
     entry: day1,
     exit: utcDate(2026, 5, 31),
   });
+  await RotableMovement.create({
+    userId: USER_ID, date: day1, msn: "5961", pn: "U92", installedSN: "805",
+  });
 
   for (const date of [day1, day2, resetDate, day4]) {
     await seedAssignment({
@@ -659,6 +658,8 @@ test("maintenance dashboard uses flight utilisation when assignments do not embe
       includeMetrics: false,
     });
   }
+  await Assignment.updateMany({ userId: USER_ID }, { $set: { source: "ACTUALS" } });
+  await Flight.updateMany({ userId: USER_ID }, { $set: { category: "Actual", aircraft: { msn: 5961, registration: "VT-MAY" } } });
 
   await MaintenanceReset.create({
     userId: USER_ID,
@@ -698,8 +699,8 @@ test("maintenance dashboard uses flight utilisation when assignments do not embe
   assert.equal(previous.tsn, 297.5);
   assert.equal(previous.csn, 299);
   assert.equal(previous.dsn, 299);
-  assert.equal(previous.tso, 197.5);
-  assert.equal(previous.tsr, 97.5);
+  assert.equal(previous.tso, "");
+  assert.equal(previous.tsr, "");
 
   assert.equal(next.tsn, 302.5);
   assert.equal(next.csn, 301);
@@ -708,10 +709,10 @@ test("maintenance dashboard uses flight utilisation when assignments do not embe
   assert.equal(next.tsr, 102.5);
 });
 
-test("saving reset status on a new date replaces the prior anchor and recomputes the full range", async () => {
+test("saving reset status on a new date keeps the prior anchor and its computed history", async () => {
   const days = [7, 8, 9, 10, 11].map(day => utcDate(2026, 5, day));
 
-  await seedFlightDays(days);
+  await seedFlightDays(days, "MX");
   await seedFleetAsset({
     msn: 5340,
     regn: "VT-RESET",
@@ -728,6 +729,8 @@ test("saving reset status on a new date replaces the prior anchor and recomputes
       bh: 10,
     });
   }
+  await Assignment.updateMany({ userId: USER_ID }, { $set: { source: "ACTUALS" } });
+  await Flight.updateMany({ userId: USER_ID }, { $set: { category: "Actual", aircraft: { msn: 5340, registration: "VT-RESET" } } });
 
   await MaintenanceReset.create({
     userId: USER_ID,
@@ -793,11 +796,10 @@ test("saving reset status on a new date replaces the prior anchor and recomputes
   }).lean();
 
   assert.equal(saveRes.statusCode, 200);
-  assert.equal(remainingResets.length, 1);
-  assert.equal(remainingResets[0].date.toISOString().slice(0, 10), "2026-05-10");
-  assert.equal(beforeReset?.tsn, 4970);
-  assert.equal(beforeReset?.csn, 997);
-  assert.equal(beforeReset?.dsn, 997);
+  assert.deepEqual(remainingResets.map(reset => reset.date.toISOString().slice(0, 10)), ["2026-05-07", "2026-05-10"]);
+  assert.equal(beforeReset?.tsn, 1000);
+  assert.equal(beforeReset?.csn, 1000);
+  assert.equal(beforeReset?.dsn, 1000);
   assert.equal(afterReset?.tsn, 5010);
   assert.equal(afterReset?.csn, 1001);
   assert.equal(afterReset?.dsn, 1001);
@@ -1870,7 +1872,7 @@ test("utilisation assumptions persist avg downdays", async () => {
   assert.equal(getRes.body.data[0].avgDowndays, 1.5);
 });
 
-test("maintenance backfill writes the first boundary day", async () => {
+test("historical lifetime status is available on the first planning day without writing a snapshot", async () => {
   const firstDay = utcDate(2026, 4, 1);
   const secondDay = utcDate(2026, 4, 2);
   const resetDate = utcDate(2026, 4, 3);
@@ -1882,6 +1884,10 @@ test("maintenance backfill writes the first boundary day", async () => {
     entry: firstDay,
     exit: utcDate(2026, 4, 30),
   });
+  await RotableMovement.create({
+    userId: USER_ID, date: firstDay, msn: "5000", pn: "PN-1", installedSN: "SN-1",
+  });
+  await GroundDay.create({ userId: USER_ID, date: resetDate, msn: "5000" });
   await seedAssignment({
     date: firstDay,
     flightNumber: "FL1",
@@ -1896,6 +1902,9 @@ test("maintenance backfill writes the first boundary day", async () => {
     registration: "VT-CCC",
     bh: 2,
   });
+  await Assignment.updateMany({ userId: USER_ID }, { $set: { source: "ACTUALS" } });
+  await Flight.updateMany({ userId: USER_ID, date: { $in: [firstDay, secondDay] } },
+    { $set: { category: "Actual", aircraft: { msn: 5000, registration: "VT-CCC" } } });
 
   await MaintenanceReset.create({
     userId: USER_ID,
@@ -1920,28 +1929,24 @@ test("maintenance backfill writes the first boundary day", async () => {
 
   await maintenanceController.computeMaintenanceLogic(req, res);
 
-  const firstDayUtil = await Utilisation.findOne({
+  const historicalSnapshots = await Utilisation.find({
     userId: USER_ID,
-    date: firstDay,
-    msnEsn: "5000",
-    pn: "PN-1",
-    snBn: "SN-1",
-  }).lean();
-
-  const secondDayUtil = await Utilisation.findOne({
-    userId: USER_ID,
-    date: secondDay,
+    date: { $lt: resetDate },
     msnEsn: "5000",
     pn: "PN-1",
     snBn: "SN-1",
   }).lean();
 
   assert.equal(res.statusCode, 200);
-  assert.equal(firstDayUtil?.tsn, 28);
-  assert.equal(secondDayUtil?.tsn, 30);
+  assert.deepEqual(historicalSnapshots, []);
+  for (const [day, expected] of [["2026-04-01", 28], ["2026-04-02", 30]]) {
+    const response = createMockResponse();
+    await maintenanceController.getMaintenanceDashboard({ user: { id: USER_ID }, query: { date: day } }, response);
+    assert.equal(response.body.data.maintenanceData[0].tsn, expected);
+  }
 });
 
-test("maintenance compute uses network effective dates when dated flights are not expanded", async () => {
+test("unexpanded network dates provide a planning window but do not prove historical utilisation", async () => {
   const viewDate = utcDate(2026, 4, 10);
   const resetDate = utcDate(2026, 4, 20);
 
@@ -1988,9 +1993,7 @@ test("maintenance compute uses network effective dates when dated flights are no
 
   assert.equal(computeRes.statusCode, 200);
   assert.match(computeRes.body.message, /Maintenance logic computed/i);
-  assert.equal(viewDayUtil?.tsn, 2000);
-  assert.equal(viewDayUtil?.csn, 1001);
-  assert.equal(viewDayUtil?.dsn, 191);
+  assert.equal(viewDayUtil, null);
 
   const dashboardRes = createMockResponse();
   await maintenanceController.getMaintenanceDashboard({
@@ -2001,7 +2004,8 @@ test("maintenance compute uses network effective dates when dated flights are no
   assert.equal(dashboardRes.statusCode, 200);
   assert.equal(dashboardRes.body.data.maintenanceData.length, 1);
   assert.equal(dashboardRes.body.data.maintenanceData[0].msnEsn, "5340");
-  assert.equal(dashboardRes.body.data.maintenanceData[0].dsn, 191);
+  assert.equal(dashboardRes.body.data.maintenanceData[0].statusSource, "unavailable");
+  assert.equal(dashboardRes.body.data.maintenanceData[0].dsn, "");
 });
 
 test("maintenance forward fill stops at a later reset and resumes from that reset", async () => {
@@ -2658,7 +2662,7 @@ test("maintenance dashboard can seed a pre-reset row from a future reset inside 
   assert.equal(res.body.data.maintenanceData[0].savedResetDate, "2026-04-20");
 });
 
-test("maintenance dashboard only shows rows from opening balance day through planning end", async () => {
+test("maintenance dashboard explains unavailable historical status and keeps the planning end limit", async () => {
   await seedFlightDays([utcDate(2026, 5, 1), utcDate(2026, 5, 31)]);
   await seedFleetAsset({
     msn: 5961,
@@ -2697,7 +2701,8 @@ test("maintenance dashboard only shows rows from opening balance day through pla
   }, afterEndRes);
 
   assert.equal(beforeOpeningRes.statusCode, 200);
-  assert.equal(beforeOpeningRes.body.data.maintenanceData.length, 0);
+  assert.equal(beforeOpeningRes.body.data.maintenanceData.length, 1);
+  assert.equal(beforeOpeningRes.body.data.maintenanceData[0].statusSource, "unavailable");
   assert.equal(openingRes.statusCode, 200);
   assert.equal(openingRes.body.data.maintenanceData.length, 1);
   assert.equal(openingRes.body.data.maintenanceData[0].msnEsn, "5961");

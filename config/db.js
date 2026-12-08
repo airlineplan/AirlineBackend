@@ -2,6 +2,7 @@ require("./dns");
 
 const dns = require("node:dns");
 const mongoose = require("mongoose");
+const { isStarRuntime, validateStarDatabaseConfig, verifyStarDatabase } = require("./starDatabase");
 
 const DEFAULT_SERVER_SELECTION_TIMEOUT_MS = 15000;
 let connectionPromise;
@@ -103,12 +104,25 @@ const validateStandardFallback = () => {
   return fallbackUri;
 };
 
-const connectWithUri = async (uri) => {
+const connectWithUri = async (uri, starRuntime) => {
   await diagnoseSrv(uri);
-  return mongoose.connect(uri, {
-    dbName: process.env.MONGO_DB_NAME || undefined,
+  const options = {
+    dbName: process.env.MONGO_DB_NAME?.trim() || undefined,
     serverSelectionTimeoutMS: getServerSelectionTimeout(),
-  });
+  };
+  if (!starRuntime) return mongoose.connect(uri, options);
+
+  // Verify privileges before handing the client to Mongoose. Opening a Mongoose
+  // connection can initialize collections and indexes before startup completes.
+  const client = new mongoose.mongo.MongoClient(uri, options);
+  try {
+    await client.connect();
+    await verifyStarDatabase(client.db());
+    mongoose.connection.setClient(client);
+  } catch (error) {
+    await client.close().catch(() => {});
+    throw error;
+  }
 };
 
 const connectDatabase = async () => {
@@ -116,8 +130,11 @@ const connectDatabase = async () => {
   if (!uri) {
     throw new Error("MONGO_URI is required");
   }
+  const starRuntime = isStarRuntime();
+  if (starRuntime) validateStarDatabaseConfig();
 
   if (mongoose.connection.readyState === 1) {
+    if (starRuntime) await verifyStarDatabase(mongoose.connection.db);
     return mongoose.connection;
   }
 
@@ -126,7 +143,7 @@ const connectDatabase = async () => {
 
   connectionPromise = (async () => {
     try {
-      await connectWithUri(uri);
+      await connectWithUri(uri, starRuntime);
     } catch (error) {
       const fallbackUri = isSrvUri(uri) && isSrvDnsError(error)
         ? validateStandardFallback()
@@ -148,7 +165,7 @@ const connectDatabase = async () => {
         "MongoDB SRV resolution failed; using explicitly configured MONGO_URI_STANDARD fallback"
       );
       await mongoose.disconnect().catch(() => {});
-      await connectWithUri(fallbackUri);
+      await connectWithUri(fallbackUri, starRuntime);
     }
 
     console.log("MongoDB connected successfully");

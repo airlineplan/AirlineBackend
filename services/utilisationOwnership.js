@@ -4,22 +4,76 @@ const Reset = require("../model/maintenanceReset");
 const Movement = require("../model/rotableMovementSchema");
 const norm = (value) => String(value ?? "").trim().toUpperCase().replace(/^0+(?=\d+$)/, "");
 const day = (value) => new Date(value).toISOString().slice(0, 10);
+const partKey = (pn, sn) => JSON.stringify([String(pn ?? "").trim().toUpperCase(), norm(sn)]);
+const append = (map, key, value) => {
+  if (!map.has(key)) map.set(key, []);
+  map.get(key).push(value);
+};
+const validDate = value => value && Number.isFinite(new Date(value).getTime());
+function latestOnDate(rows, target, key = "date") {
+  let low = 0, high = rows?.length || 0;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (rows[mid][key] <= target) low = mid + 1;
+    else high = mid;
+  }
+  return rows?.[low - 1];
+}
 function buildOwnershipCache({ fleet = [], onwings = [], resets = [], movements = [] }) {
   const eventsBySn = new Map();
+  const eventsByPart = new Map(), resetsBySn = new Map(), resetsByPart = new Map();
+  const partNumbersBySn = new Map(), slots = new Map(), wingsByMsn = new Map(), hostsByWingSerial = new Map();
+  const aircraftMsns = new Set(fleet.filter(row => !row.category || row.category === "Aircraft").map(row => norm(row.sn)).filter(Boolean));
+  const identifyPart = (pn, sn) => {
+    if (!String(pn ?? "").trim()) return;
+    if (!partNumbersBySn.has(sn)) partNumbersBySn.set(sn, new Set());
+    partNumbersBySn.get(sn).add(partKey(pn, sn));
+  };
+  const chronological = (a, b) => new Date(a.date) - new Date(b.date)
+    || new Date(a.createdAt || 0) - new Date(b.createdAt || 0)
+    || String(a._id || "").localeCompare(String(b._id || ""));
+  for (const row of [...resets].filter(row => validDate(row.date)).sort(chronological)) {
+    const sn = norm(row.snBn);
+    if (!sn) continue;
+    const reset = { ...row, date: day(row.date) };
+    append(resetsBySn, sn, reset);
+    append(resetsByPart, partKey(row.pn, sn), reset);
+    identifyPart(row.pn, sn);
+  }
+  for (const row of [...onwings].filter(row => validDate(row.date)).sort(chronological)) {
+    const msn = norm(row.msn);
+    if (!msn) continue;
+    aircraftMsns.add(msn);
+    const serials = [row.pos1Esn || row.eng1Esn, row.pos2Esn || row.eng2Esn, row.apun].map(norm);
+    append(wingsByMsn, msn, { date: day(row.date), serials });
+    for (const sn of serials.filter(Boolean)) {
+      if (!hostsByWingSerial.has(sn)) hostsByWingSerial.set(sn, new Set());
+      hostsByWingSerial.get(sn).add(msn);
+    }
+  }
   for (const row of movements) {
+    if (!validDate(row.date)) continue;
     const effective = new Date(`${day(row.date)}T00:00:00Z`);
     effective.setUTCDate(effective.getUTCDate() + 1);
+    const effectiveDay = day(effective);
+    const position = norm(row.position);
+    if (["#1", "#2", "APU"].includes(position)) {
+      append(slots, JSON.stringify([norm(row.msn), position]), { row, effective: effectiveDay });
+    }
     for (const [field, type] of [["removedSN", "removed"], ["installedSN", "installed"]]) {
       const sn = norm(row[field]);
       if (!sn) continue;
-      if (!eventsBySn.has(sn)) eventsBySn.set(sn, []);
-      eventsBySn.get(sn).push({ row, type, effective: day(effective) });
+      const event = { row, type, effective: effectiveDay };
+      append(eventsBySn, sn, event);
+      append(eventsByPart, partKey(row.pn, sn), event);
+      identifyPart(row.pn, sn);
     }
   }
-  for (const events of eventsBySn.values()) events.sort((a, b) => a.effective.localeCompare(b.effective)
+  for (const events of [...eventsBySn.values(), ...eventsByPart.values(), ...slots.values()]) events.sort((a, b) => a.effective.localeCompare(b.effective)
     || (a.type === b.type ? 0 : a.type === "removed" ? -1 : 1)
-    || new Date(a.row.createdAt || 0) - new Date(b.row.createdAt || 0) || String(a.row._id || "").localeCompare(String(b.row._id || "")));
-  return { fleet, onwings, resets, movements, eventsBySn, resolved: new Map() };
+    || chronological(a.row, b.row));
+  return { fleet, onwings, resets, movements, eventsBySn, resolved: new Map(),
+    eventsByPart, resetsBySn, resetsByPart, partNumbersBySn, slots, aircraftMsns, wingsByMsn, hostsByWingSerial };
 }
 async function loadOwnershipCache(userId) {
   const [fleet, onwings, resets, movements] = await Promise.all([
@@ -28,41 +82,52 @@ async function loadOwnershipCache(userId) {
   ]);
   return buildOwnershipCache({ fleet, onwings, resets, movements });
 }
-function resolveFromCache({ sn, date, cache }) {
-  const target = day(date), original = norm(sn), memo = `${original}|${target}`;
+function resolveFromCache({ pn, sn, date, cache }) {
+  const target = day(date), original = norm(sn), identity = partKey(pn, original);
+  const memo = JSON.stringify([identity, target]);
   if (cache.resolved.has(memo)) return cache.resolved.get(memo);
   const chain = [], visited = new Set();
-  let current = original, rootMsn = null;
+  let current = original, rootMsn = null, status = "unresolved";
   while (current) {
     if (visited.has(current) || chain.length >= 10) {
       console.warn(`Maintenance ownership cycle/depth limit: ${[...chain, current].join(" -> ")}`);
       break;
     }
     visited.add(current); chain.push(current);
-    const event = (cache.eventsBySn.get(current) || []).filter((item) => item.effective <= target).at(-1);
+    const scoped = current === original && String(pn ?? "").trim() && cache.partNumbersBySn.has(current);
+    const events = scoped ? cache.eventsByPart.get(identity) : cache.eventsBySn.get(current);
+    const resets = scoped ? cache.resetsByPart.get(identity) : cache.resetsBySn.get(current);
+    const event = latestOnDate(events, target, "effective");
     if (event) {
-      if (event.type === "removed") break;
-      const position = String(event.row.position || "").trim();
-      if (["#1", "#2"].includes(position)) {
-        const latestSlot = cache.movements.filter((row) => norm(row.msn) === norm(event.row.msn) && row.position === position
-          && day(row.date) < target).sort((a, b) => new Date(a.date) - new Date(b.date) || new Date(a.createdAt || 0) - new Date(b.createdAt || 0)).at(-1);
-        if (latestSlot && norm(latestSlot.installedSN) !== current) break;
+      if (event.type === "removed") { status = "spare"; break; }
+      const position = norm(event.row.position);
+      if (["#1", "#2", "APU"].includes(position)) {
+        const latestSlot = latestOnDate(cache.slots.get(JSON.stringify([norm(event.row.msn), position])), target, "effective");
+        if (latestSlot && partKey(latestSlot.row.pn, latestSlot.row.installedSN) !== partKey(event.row.pn, current)) {
+          status = "spare"; break;
+        }
       }
       current = norm(event.row.msn); continue;
     }
-    if (cache.fleet.some((row) => norm(row.sn) === current && (!row.category || row.category === "Aircraft"))) { rootMsn = current; break; }
-    const latestByMsn = new Map();
-    for (const row of [...cache.onwings].sort((a, b) => new Date(b.date) - new Date(a.date))) {
-      if (day(row.date) <= target && !latestByMsn.has(norm(row.msn))) latestByMsn.set(norm(row.msn), row);
+    if (cache.aircraftMsns.has(current) && (!scoped || !events?.length
+      && !resets?.some(row => norm(row.msnEsn) !== current))) {
+      rootMsn = current; status = "installed"; break;
     }
-    const wing = [...latestByMsn.values()].find((row) => [row.pos1Esn, row.pos2Esn, row.apun].some((value) => norm(value) === current));
-    if (wing) { current = norm(wing.msn); continue; }
-    const reset = [...cache.resets].filter((row) => norm(row.snBn) === current && day(row.date) <= target)
-      .sort((a, b) => new Date(b.date) - new Date(a.date) || new Date(b.createdAt || 0) - new Date(a.createdAt || 0))[0];
+    const wingHosts = Array.from(cache.hostsByWingSerial.get(current) || []);
+    const canUseWing = !scoped || cache.partNumbersBySn.get(current).size === 1 && (events?.length || resets?.length);
+    const matchingHosts = canUseWing ? wingHosts.map(msn => ({ msn, snapshot: latestOnDate(cache.wingsByMsn.get(msn), target) }))
+      .filter(({ snapshot }) => snapshot?.serials.includes(current))
+      .sort((a, b) => b.snapshot.date.localeCompare(a.snapshot.date)) : [];
+    if (matchingHosts.length && matchingHosts[0].snapshot.date !== matchingHosts[1]?.snapshot.date) {
+      current = matchingHosts[0].msn; continue;
+    }
+    if (matchingHosts.length > 1) break;
+    const reset = latestOnDate(resets, target);
     if (reset && norm(reset.msnEsn) && norm(reset.msnEsn) !== current) { current = norm(reset.msnEsn); continue; }
+    if (reset || events?.[0]?.type === "installed" || (wingHosts.length && canUseWing)) status = "spare";
     break;
   }
-  const result = { rootMsn, chain };
+  const result = { rootMsn, chain, status };
   cache.resolved.set(memo, result);
   return result;
 }
@@ -76,7 +141,9 @@ async function validateOwnershipHistory({ userId, movements, resets, deleteMovem
   const movementKey = (row) => [norm(row.msn), norm(row.pn), norm(row.position), day(row.date)].join("|");
   const history = cache.movements.filter((row) => String(row._id) !== String(deleteMovementId)
     && !incoming.some((next) => (next.id && String(next.id) === String(row._id)) || (!next.id && movementKey(next) === movementKey(row))));
-  const resetHistory = cache.resets.filter((row) => !(resets || []).some((next) => norm(next.snBn) === norm(row.snBn) && norm(next.pn) === norm(row.pn)));
+  const resetHistory = cache.resets.filter((row) => !(resets || []).some((next) =>
+    partKey(next.pn, next.snBn) === partKey(row.pn, row.snBn)
+    && norm(next.msnEsn) === norm(row.msnEsn) && day(next.date) === day(row.date)));
   const events = [];
   for (const [index, row] of [...resetHistory, ...(resets || [])].entries()) {
     const child = norm(row.snBn), parent = norm(row.msnEsn);
@@ -125,4 +192,4 @@ async function validateOwnershipHistory({ userId, movements, resets, deleteMovem
     parents.set(event.child, event.parent);
   }
 }
-module.exports = { buildOwnershipCache, loadOwnershipCache, resolveFromCache, resolveUtilisationOwner, validateOwnershipHistory };
+module.exports = { buildOwnershipCache, loadOwnershipCache, resolveFromCache, resolveUtilisationOwner, validateOwnershipHistory, partKey };

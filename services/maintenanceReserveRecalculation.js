@@ -31,7 +31,8 @@ async function loadCostContext(userId, flights, config) {
   ]);
   const normalized = normalizeCostConfig({ ...(rawConfig || {}), reportingCurrency: revenue?.reportingCurrency || rawConfig?.reportingCurrency,
     fxRates: revenue?.fxRates || rawConfig?.fxRates, fleet });
-  return { ...normalized, aircraftOnwing: [...(mr.aircraftOnwing || []), ...normalized.aircraftOnwing],
+  return { ...normalized, reserveOwnership: mr.reserveOwnership, cycleAssignments: mr.cycleAssignments,
+    aircraftOnwing: [...(mr.aircraftOnwing || []), ...normalized.aircraftOnwing],
     maintenanceReserveSchedule: rawConfig?.maintenanceReserveSchedule || [], fleet };
 }
 async function recalculateActualCosts(userId, { mrOnly = false } = {}) {
@@ -57,7 +58,7 @@ async function refreshMaintenanceReserves(userId, { mrAccId, esns, recalculate =
   const ids = new Set(selected.map((row) => String(row.mrAccId).trim().toUpperCase()));
   const previous = config.maintenanceReserveSchedule || [];
   const rows = generateMaintenanceReserveScheduleWithContributions(selected, previous.filter((row) => ids.has(String(row.mrAccId).trim().toUpperCase())), flights,
-    { ...severity, aircraftOnwing: [...(context.aircraftOnwing || []), ...(config.aircraftOnwing || [])], schMxEvents: config.schMxEvents || [] });
+    { ...context, ...severity, aircraftOnwing: [...(context.aircraftOnwing || []), ...(config.aircraftOnwing || [])], schMxEvents: config.schMxEvents || [] });
   const merged = [...previous.filter((row) => !ids.has(String(row.mrAccId).trim().toUpperCase())), ...rows];
   await CostConfig.updateOne({ userId }, { $set: { maintenanceReserveSchedule: merged } });
   if (recalculate) await recalculateActualCosts(userId, { mrOnly: true });

@@ -1,4 +1,4 @@
-const { buildOwnershipCache, loadOwnershipCache, resolveFromCache, validateOwnershipHistory } = require("../services/utilisationOwnership");
+const { buildOwnershipCache, loadOwnershipCache, partKey, resolveFromCache, validateOwnershipHistory } = require("../services/utilisationOwnership");
 const { getUtilisationFlights, selectUtilisationFlights } = require("../utils/utilisationFlights");
 const Aircraft = require("../model/aircraftSchema.js");
 const Utilisation = require("../model/utilisation.js");
@@ -17,7 +17,8 @@ const { revalidateAssignmentsForUser } = require("../utils/assignmentSync");
 const {
     applyMaintenanceEvent,
     getAssumptionUsageForDate,
-    projectDailyState
+    projectDailyState,
+    rewindLifetimeState
 } = require("../services/maintenanceProjectionService");
 const moment = require('moment'); // <-- Added missing moment import
 const { createFlightNumberMatcher } = require("../utils/flightNumberMatch");
@@ -882,11 +883,12 @@ const createConfiguredProjectionTraceWriter = () => {
 const createMaintenanceDashboardUsageResolver = async ({
     userId,
     resets = [],
+    historicalResets = [],
     selectedDate,
     assumptions = []
 }) => {
     const targetDate = moment.utc(selectedDate).startOf("day");
-    const projectionResets = (Array.isArray(resets) ? resets : [])
+    const projectionResets = [...resets, ...historicalResets]
         .filter(Boolean)
         .map(reset => ({ reset, resetDate: moment.utc(reset.date).startOf("day") }))
         .filter(({ reset, resetDate }) => (reset.snBn || reset.msnEsn) && resetDate.isValid() && !resetDate.isSame(targetDate, "day"));
@@ -921,7 +923,7 @@ const createMaintenanceDashboardUsageResolver = async ({
 
     const [movementRecords, assetOnwingRows] = await Promise.all([
         RotableMovement.find(movementFilter)
-            .select("date msn position installedSN removedSN createdAt")
+            .select("date msn pn position installedSN removedSN createdAt")
             .lean(),
         assetKeys.length > 0
             ? AircraftOnwing.find(onwingAssetFilter).select("msn date pos1Esn pos2Esn apun").lean()
@@ -1045,11 +1047,15 @@ const createMaintenanceDashboardUsageResolver = async ({
         "aircraft.msn": { $in: numericMsns }
     };
     if (userKey) assignmentFilter.userId = userKey;
-    const assignments = numericMsns.length > 0
-        ? await Assignment.find(assignmentFilter)
-            .select("date aircraft.msn flightNumber metrics source")
-            .lean()
-        : [];
+    const historicalRange = historicalResets.length ? {
+        $gte: targetDate.toDate(),
+        $lt: moment.max(historicalResets.map(row => moment.utc(row.date))).startOf("day").add(1, "day").toDate()
+    } : null;
+    const [assignments, historicalGroundDays] = await Promise.all([
+        numericMsns.length > 0 ? Assignment.find(assignmentFilter)
+            .select("date aircraft.msn flightNumber metrics source isValid").lean() : [],
+        historicalRange ? GroundDay.find({ userId: userKey, date: historicalRange }).select("date msn").lean() : []
+    ]);
 
     const flightNumbers = [...new Set(assignments
         .map(assignment => String(assignment.flightNumber || "").trim().toUpperCase())
@@ -1060,11 +1066,19 @@ const createMaintenanceDashboardUsageResolver = async ({
             $gte: rangeStart.toDate(),
             $lt: rangeEnd.clone().endOf("day").toDate()
         },
-        flight: { $in: flightNumbers.map(flightNumber => new RegExp(`^${escapeRegex(flightNumber)}$`, "i")) }
     };
+    const matchingFlightNumbers = { flight: { $in: flightNumbers.map(flightNumber => new RegExp(`^${escapeRegex(flightNumber)}$`, "i")) } };
+    if (historicalRange) {
+        flightFilter.$or = [
+            matchingFlightNumbers, { "aircraft.msn": { $in: numericMsns } },
+            { msn: { $in: [...numericMsns, ...numericMsns.map(String)] } },
+            { "aircraft.registration": { $in: ownershipFleet.filter(row => row.regn).map(row =>
+                new RegExp(`^${escapeRegex(String(row.regn).trim())}$`, "i")) } }
+        ];
+    } else Object.assign(flightFilter, matchingFlightNumbers);
     if (userKey) flightFilter.userId = userKey;
-    const flightRecords = selectUtilisationFlights(flightNumbers.length > 0
-        ? await Flight.find(flightFilter).select("date flight bh fh category aircraft msn").lean()
+    const flightRecords = selectUtilisationFlights(flightNumbers.length > 0 || historicalRange
+        ? await Flight.find(flightFilter).select("date flight bh fh category aircraft msn depStn arrStn std").lean()
         : []);
 
     const assignmentsByDateAndMsn = new Map();
@@ -1074,15 +1088,85 @@ const createMaintenanceDashboardUsageResolver = async ({
         assignmentsByDateAndMsn.get(key).push(assignment);
     }
     const flightsByDateAndNumber = new Map();
+    const historicalFlightsByAircraftDay = new Map();
     for (const flight of flightRecords) {
         const flightNumber = String(flight.flight || "").trim().toUpperCase();
         const key = `${getUtcDateKey(flight.date)}|${flightNumber}`;
         if (!flightsByDateAndNumber.has(key)) flightsByDateAndNumber.set(key, []);
         flightsByDateAndNumber.get(key).push(flight);
+        if (historicalRange) {
+            const flightDay = getUtcDateKey(flight.date);
+            const registration = String(flight.aircraft?.registration || "").trim().toUpperCase();
+            const fleetMatches = registration ? ownershipFleet.filter(asset =>
+                (!asset.category || asset.category === "Aircraft") && String(asset.regn || "").trim().toUpperCase() === registration
+                && (!asset.entry || getUtcDateKey(asset.entry) <= flightDay) && (!asset.exit || getUtcDateKey(asset.exit) >= flightDay)
+            ) : [];
+            const msn = normalizeAssetIdentity(flight.aircraft?.msn || flight.msn || (fleetMatches.length === 1 ? fleetMatches[0].sn : ""));
+            if (!msn) continue;
+            const aircraftDay = `${flightDay}|${msn}`;
+            if (!historicalFlightsByAircraftDay.has(aircraftDay)) historicalFlightsByAircraftDay.set(aircraftDay, new Map());
+            const leg = JSON.stringify([flightNumber, flight.depStn, flight.arrStn, flight.std]);
+            const flights = historicalFlightsByAircraftDay.get(aircraftDay);
+            if (!flights.has(leg) || flight.category === "Actual") flights.set(leg, flight);
+        }
     }
+    const groundDays = new Set(historicalGroundDays.map(row => `${getUtcDateKey(row.date)}|${normalizeAssetIdentity(row.msn)}`));
+
+    const historicalUsage = ({ assetKey, pn, date, metric, ownershipOnly }) => {
+        const owner = resolveFromCache({ sn: assetKey, pn, date, cache: ownershipCache });
+        if (owner.status === "unresolved") return { hasCoverage: false, timeUsage: null, cycleUsage: null };
+        if (owner.status === "spare") return { hasCoverage: true, timeUsage: 0, cycleUsage: 0 };
+        const msn = owner.rootMsn;
+        const dayKey = getUtcDateKey(date);
+        const key = `${dayKey}|${msn}`;
+        const aircraft = ownershipFleet.find(row => normalizeAssetIdentity(row.sn) === msn);
+        if ((aircraft?.entry && getUtcDateKey(aircraft.entry) > dayKey)
+            || (aircraft?.exit && getUtcDateKey(aircraft.exit) < dayKey)) {
+            return { hasCoverage: false, timeUsage: null, cycleUsage: null };
+        }
+        if (ownershipOnly) return { hasCoverage: true, msn };
+        const flights = [...(historicalFlightsByAircraftDay.get(key)?.values() || [])];
+        const dailyAssignments = (assignmentsByDateAndMsn.get(key) || []).filter(row => row.isValid !== false);
+        const actual = flights.some(row => row.category === "Actual") || dailyAssignments.some(row => row.source === "ACTUALS");
+        if (!actual && groundDays.has(key)) return { hasCoverage: true, timeUsage: 0, cycleUsage: 0 };
+        const chosenFlights = flights.filter(row => (row.category === "Actual") === actual);
+        const timeKey = metric === "FH" ? "fh" : "bh";
+        const assignmentTimeKey = metric === "FH" ? "flightHours" : "blockHours";
+        const knownTime = value => {
+            const time = normalizeMetricNumber(value);
+            return time !== null && time >= 0 ? time : null;
+        };
+        const linked = new Set();
+        const readings = [];
+        for (const assignment of dailyAssignments.filter(row => (row.source === "ACTUALS") === actual)) {
+            const number = String(assignment.flightNumber || "").trim().toUpperCase();
+            const matches = chosenFlights.filter(row => String(row.flight || "").trim().toUpperCase() === number);
+            const reportedTime = knownTime(assignment.metrics?.[assignmentTimeKey]);
+            const unassignedMatches = (flightsByDateAndNumber.get(`${dayKey}|${number}`) || []).filter(row =>
+                !row.aircraft?.msn && !row.msn && !row.aircraft?.registration && (row.category === "Actual") === actual);
+            const match = matches.length === 1 ? matches[0] : unassignedMatches.length === 1 ? unassignedMatches[0] : null;
+            const matchingTime = match ? knownTime(match[timeKey]) : null;
+            const measuredTime = actual || reportedTime > 0 ? reportedTime ?? matchingTime : matchingTime;
+            const reportedCycles = normalizeMetricNumber(assignment.metrics?.cycles);
+            if (matches.length > 1) continue;
+            matches.forEach(row => linked.add(row));
+            readings.push({ time: measuredTime, cycles: reportedCycles > 0 ? reportedCycles : 1 });
+        }
+        for (const flight of chosenFlights.filter(row => !linked.has(row))) {
+            readings.push({ time: knownTime(flight[timeKey]), cycles: 1 });
+        }
+        return {
+            hasCoverage: readings.length > 0,
+            timeUsage: readings.length && readings.every(row => row.time !== null) ? readings.reduce((sum, row) => sum + row.time, 0) : null,
+            cycleUsage: readings.length ? readings.reduce((sum, row) => sum + row.cycles, 0) : null,
+            projected: !actual && readings.length > 0,
+            msn
+        };
+    };
 
     const usageByAssetDateAndMetric = new Map();
-    return ({ assetKey, date, metric }) => {
+    return ({ assetKey, date, metric, pn, historical = false, ownershipOnly = false }) => {
+        if (historical) return historicalUsage({ assetKey, pn, date, metric, ownershipOnly });
         const usageKey = `${normalizeAssetIdentity(assetKey)}|${getUtcDateKey(date)}|${metric || "BH"}`;
         if (usageByAssetDateAndMetric.has(usageKey)) return usageByAssetDateAndMetric.get(usageKey);
 
@@ -1892,9 +1976,6 @@ const buildMaintenanceStatusFromReset = async ({
     const targetDate = moment.utc(selectedDate).startOf("day");
     if (!resetDate.isValid() || !targetDate.isValid()) return null;
 
-    // A status record is an observation/baseline, not a future target to work
-    // backwards from. Without a baseline at or before the requested date there
-    // is no causally valid state to return.
     if (targetDate.isBefore(resetDate)) return null;
 
     let currentState = {
@@ -1947,6 +2028,57 @@ const buildMaintenanceStatusFromReset = async ({
     return {
         ...currentState,
         timeMetric: reset.timeMetric
+    };
+};
+
+const getHistoricalMaintenanceStatus = ({ reset, selectedDate, usageResolver, calendars }) => {
+    const baselineDate = moment.utc(reset.date).startOf("day");
+    const targetDate = moment.utc(selectedDate).startOf("day");
+    const usageParams = { assetKey: reset.snBn || reset.msnEsn, pn: reset.pn, metric: reset.timeMetric, historical: true };
+    const targetOwner = usageResolver({ ...usageParams, date: targetDate, ownershipOnly: true });
+    const unavailable = message => ({ source: "unavailable", message, metrics: {} });
+    if (!targetOwner.hasCoverage) {
+        return unavailable("Historical counters unavailable because the component's ownership is unknown on the reporting date.");
+    }
+
+    const dailyUsage = [];
+    const hostMsns = new Set([normalizeAssetIdentity(reset.msnEsn), targetOwner.msn].filter(Boolean));
+    for (let cursor = baselineDate.clone(); cursor.isAfter(targetDate); cursor.subtract(1, "day")) {
+        const usage = usageResolver({ ...usageParams, date: cursor });
+        dailyUsage.push(usage);
+        if (usage.msn) hostMsns.add(usage.msn);
+    }
+    const inInterval = value => value && moment.utc(value).isAfter(targetDate, "day")
+        && moment.utc(value).isSameOrBefore(baselineDate, "day");
+    const hasInterveningEvent = calendars.some(calendar => {
+        const sameComponent = calendar.snBn && reset.snBn
+            && partKey(calendar.calPn || reset.pn, calendar.snBn) === partKey(reset.pn, reset.snBn);
+        const parentEvent = !calendar.snBn && !calendar.calPn && hostMsns.has(normalizeAssetIdentity(calendar.calMsn));
+        return (sameComponent || parentEvent) && (
+            inInterval(calendar.lastOccurre) || inInterval(calendar.firstOccurrenceDate)
+            || (calendar.generatedOccurrences || []).some(event =>
+                inInterval(event.triggerDate) || (event.groundStartDate && event.groundEndDate
+                    && moment.utc(event.groundStartDate).isSameOrBefore(baselineDate, "day")
+                    && moment.utc(event.groundEndDate).isAfter(targetDate, "day")))
+        );
+    });
+    if (hasInterveningEvent) {
+        return unavailable("Historical counters unavailable across a maintenance event. A saved status or an earlier baseline is required.");
+    }
+    const metrics = rewindLifetimeState(reset, dailyUsage);
+    if (Object.values(metrics).every(value => value === null)) {
+        return unavailable("Historical counters unavailable because utilisation or baseline values are incomplete.");
+    }
+    const projected = dailyUsage.some(day => day.projected);
+    const incomplete = Object.entries(metrics).some(([key, value]) => value === null && normalizeMetricNumber(reset[key]) !== null);
+    return {
+        source: projected ? "historical-planned" : "historical",
+        message: incomplete
+            ? `Some lifetime counters are unavailable due to incomplete ${projected ? "planned" : "historical"} utilisation.`
+            : projected
+            ? "Lifetime counters reconstructed using planned utilisation. Other counters require a saved status."
+            : "Lifetime counters reconstructed from historical utilisation. Other counters require a saved status.",
+        metrics
     };
 };
 
@@ -2012,14 +2144,14 @@ exports.getMaintenanceDashboard = async (req, res) => {
             const dashboardWindow = await getMaintenanceDashboardDateWindow({ userId });
             if (dashboardWindow) {
                 const requestedDate = selectedDateBounds.start.clone();
-                const isBeforeWindow = requestedDate.isBefore(dashboardWindow.openingBalanceDate);
                 const isAfterWindow = requestedDate.isAfter(dashboardWindow.endDate);
 
-                if (isBeforeWindow || isAfterWindow) {
+                if (isAfterWindow) {
                     return res.status(200).json({
                         success: true,
                         data: {
                             maintenanceData: [],
+                            statusMessage: "This date is after the available maintenance planning period.",
                             aircraft,
                             utilisation,
                             status,
@@ -2084,13 +2216,10 @@ exports.getMaintenanceDashboard = async (req, res) => {
             fleetAssets.forEach(asset => addTitledBySn(titledBySn, asset));
             allFleetAssets.forEach(asset => addTitledBySn(titledBySn, asset));
 
+            const dashboardKey = row => row.pn && row.snBn ? partKey(row.pn, row.snBn) : buildResetGroupKey(row);
             const utilByKey = new Map();
             utils.forEach(record => {
-                const key = [
-                    String(record.msnEsn || "").trim().toUpperCase(),
-                    String(record.pn || "").trim().toUpperCase(),
-                    String(record.snBn || "").trim().toUpperCase()
-                ].join("|");
+                const key = dashboardKey(record);
                 if (!utilByKey.has(key)) {
                     utilByKey.set(key, record);
                 }
@@ -2098,11 +2227,7 @@ exports.getMaintenanceDashboard = async (req, res) => {
 
             const resetRecordsByKey = new Map();
             resetRecords.forEach(record => {
-                const key = [
-                    String(record.msnEsn || "").trim().toUpperCase(),
-                    String(record.pn || "").trim().toUpperCase(),
-                    String(record.snBn || "").trim().toUpperCase()
-                ].join("|");
+                const key = dashboardKey(record);
                 const recordsForKey = resetRecordsByKey.get(key) || [];
                 recordsForKey.push(record);
                 resetRecordsByKey.set(key, recordsForKey);
@@ -2112,11 +2237,7 @@ exports.getMaintenanceDashboard = async (req, res) => {
             const selectedDate = selectedDateMoment.format("YYYY-MM-DD");
             const rowSourcesByKey = new Map(utilByKey);
             resetRecords.forEach(record => {
-                const key = [
-                    String(record.msnEsn || "").trim().toUpperCase(),
-                    String(record.pn || "").trim().toUpperCase(),
-                    String(record.snBn || "").trim().toUpperCase()
-                ].join("|");
+                const key = dashboardKey(record);
                 if (!rowSourcesByKey.has(key)) {
                     rowSourcesByKey.set(key, record);
                 }
@@ -2135,7 +2256,6 @@ exports.getMaintenanceDashboard = async (req, res) => {
             });
 
             const rowPlans = rowSourceEntries.map(([utilKey]) => {
-                const util = utilByKey.get(utilKey) || null;
                 const resetRecordsForKey = resetRecordsByKey.get(utilKey) || [];
                 const record = resetRecordsForKey.find(reset =>
                     moment.utc(reset.date).isSameOrBefore(selectedDateMoment)
@@ -2143,20 +2263,37 @@ exports.getMaintenanceDashboard = async (req, res) => {
                 const exactResetRecord = resetRecordsForKey.find(reset =>
                     isSameUtcDay(reset.date, selectedDateMoment)
                 );
-                const sourceRecord = exactResetRecord || record || resetRecordsForKey.at(-1) || util;
-                const baselineAvailable = Boolean(record || (!resetRecordsForKey.length && util));
-                return { utilKey, util, exactResetRecord, sourceRecord, baselineAvailable };
+                const candidate = utilByKey.get(utilKey);
+                // Older versions wrote speculative utilisation before the first reset.
+                // A saved reset-point marker provides independent provenance.
+                const util = record || !resetRecordsForKey.length || candidate?.setFlag === "Y" ? candidate : null;
+                const sourceRecord = exactResetRecord || record || util || resetRecordsForKey.at(-1);
+                const historical = Boolean(!record && !util && sourceRecord);
+                return { util, exactResetRecord, sourceRecord, historical };
             }).filter(plan => plan.sourceRecord);
-            const dashboardUsageResolver = await createMaintenanceDashboardUsageResolver({
-                userId,
-                resets: rowPlans.filter(plan => plan.baselineAvailable).map(({ sourceRecord }) => sourceRecord),
-                selectedDate: selectedDateMoment,
-                assumptions: utilisationAssumptions
-            });
+            const historicalResets = rowPlans.filter(plan => plan.historical).map(plan => plan.sourceRecord);
+            const [dashboardUsageResolver, historicalCalendars] = await Promise.all([
+                createMaintenanceDashboardUsageResolver({
+                    userId,
+                    resets: rowPlans.filter(plan => !plan.historical && (!plan.util
+                        || buildResetGroupKey(plan.util) !== buildResetGroupKey(plan.sourceRecord))).map(plan => plan.sourceRecord),
+                    historicalResets,
+                    selectedDate: selectedDateMoment,
+                    assumptions: utilisationAssumptions
+                }),
+                historicalResets.length ? MaintenanceCalendar.find({ userId }).select(
+                    "calMsn calPn snBn lastOccurre firstOccurrenceDate generatedOccurrences.triggerDate generatedOccurrences.groundStartDate generatedOccurrences.groundEndDate"
+                ).lean() : []
+            ]);
 
-            const rows = await Promise.all(rowPlans.map(async ({ utilKey, util, exactResetRecord, sourceRecord, baselineAvailable }) => {
+            const rows = await Promise.all(rowPlans.map(async ({ util, exactResetRecord, sourceRecord, historical }) => {
                 const savedResetDate = sourceRecord?.date ? moment.utc(sourceRecord.date).format("YYYY-MM-DD") : "";
-                const computedMetricSource = baselineAvailable && sourceRecord
+                const historicalStatus = historical && dashboardUsageResolver
+                    ? getHistoricalMaintenanceStatus({ reset: sourceRecord, selectedDate: selectedDateMoment,
+                        usageResolver: dashboardUsageResolver, calendars: historicalCalendars })
+                    : null;
+                const appliesStoredUtil = util && buildResetGroupKey(util) === buildResetGroupKey(sourceRecord);
+                const computedMetricSource = !historical && !exactResetRecord && !appliesStoredUtil
                     ? await buildMaintenanceStatusFromReset({
                         userId,
                         reset: sourceRecord,
@@ -2165,10 +2302,10 @@ exports.getMaintenanceDashboard = async (req, res) => {
                         usageResolver: dashboardUsageResolver
                     })
                     : null;
-                const metricSource = baselineAvailable ? (exactResetRecord
-                    || util
-                    || computedMetricSource
-                    || sourceRecord) : {};
+                const metricSource = historical ? historicalStatus?.metrics || {}
+                    : exactResetRecord || (appliesStoredUtil ? util : computedMetricSource) || sourceRecord;
+                const statusSource = historical ? historicalStatus?.source || "unavailable"
+                    : exactResetRecord || appliesStoredUtil ? "recorded" : "projected";
 
                 return {
                     id: sourceRecord?._id,
@@ -2183,8 +2320,9 @@ exports.getMaintenanceDashboard = async (req, res) => {
                     asOnDate: selectedDate,
                     resetDate: savedResetDate,
                     timeMetric: sourceRecord?.timeMetric || "BH",
-                    baselineAvailable,
-                    statusMessage: baselineAvailable ? "" : `Counters unavailable before the first baseline on ${savedResetDate}.`,
+                    baselineAvailable: statusSource !== "unavailable",
+                    statusSource,
+                    statusMessage: historicalStatus?.message || (historical ? "Historical counters unavailable." : ""),
                     tsn: metricSource?.tsn ?? "",
                     csn: metricSource?.csn ?? "",
                     dsn: metricSource?.dsn ?? "",
@@ -2205,6 +2343,7 @@ exports.getMaintenanceDashboard = async (req, res) => {
             success: true,
             data: {
                 maintenanceData, // The aggregated frontend status table
+                statusMessage: date && maintenanceData.length === 0 ? "No maintenance baseline or saved status is available for this date." : "",
                 aircraft,
                 utilisation,
                 status,
@@ -2251,19 +2390,19 @@ exports.getResetRecords = async (req, res) => {
         // Format data for the React frontend (map _id to id, format dates)
         const formattedRecords = resetRecords.map(record => ({
             id: record._id,
-            date: moment(record.date).format("YYYY-MM-DD"),
+            date: moment.utc(record.date).format("YYYY-MM-DD"),
             msnEsn: record.msnEsn || "",
             pn: record.pn || "",
             snBn: record.snBn || "",
-            tsn: record.tsn || "",
-            csn: record.csn || "",
-            dsn: record.dsn || "",
-            tso: record.tsoTsr || "",
-            cso: record.csoCsr || "",
-            dso: record.dsoDsr || "",
-            tsr: record.tsRplmt || "",
-            csr: record.csRplmt || "",
-            dsr: record.dsRplmt || "",
+            tsn: record.tsn ?? "",
+            csn: record.csn ?? "",
+            dsn: record.dsn ?? "",
+            tso: record.tsoTsr ?? "",
+            cso: record.csoCsr ?? "",
+            dso: record.dsoDsr ?? "",
+            tsr: record.tsRplmt ?? "",
+            csr: record.csRplmt ?? "",
+            dsr: record.dsRplmt ?? "",
             metric: record.timeMetric || "BH"
         }));
 
@@ -2289,7 +2428,6 @@ exports.bulkSaveResetRecords = async (req, res) => {
         }
 
         const bulkOperations = [];
-        const replaceExistingResetOps = [];
         const saveDateStrings = new Set();
         const changedResetGroups = new Map();
         const seenResetGroups = new Set();
@@ -2364,18 +2502,6 @@ exports.bulkSaveResetRecords = async (req, res) => {
             saveDateStrings.add(moment(normalizedDate).format("YYYY-MM-DD"));
             changedResetGroups.set(resetGroupKey, resetGroup);
 
-            replaceExistingResetOps.push({
-                deleteMany: {
-                    filter: {
-                        userId: String(userId),
-                        msnEsn,
-                        pn,
-                        snBn,
-                        date: { $ne: normalizedDate }
-                    }
-                }
-            });
-
             // 1. MaintenanceReset mapping (for the explicit reset date)
             bulkOperations.push({
                 updateOne: {
@@ -2404,23 +2530,11 @@ exports.bulkSaveResetRecords = async (req, res) => {
             await MaintenanceReset.bulkWrite(bulkOperations, { ordered: false });
         }
 
-        if (replaceExistingResetOps.length > 0) {
-            await MaintenanceReset.bulkWrite(replaceExistingResetOps, { ordered: false });
-        }
-
-        if (changedResetGroups.size > 0) {
-            await Promise.all([...changedResetGroups.values()].map(group => Utilisation.deleteMany({
-                userId: String(userId),
-                msnEsn: group.msnEsn,
-                pn: group.pn,
-                snBn: group.snBn
-            })));
-        }
-
         if (saveDateStrings.size > 0) {
             await recomputeMaintenanceTimeline({
                 userId,
-                resetGroups: [...changedResetGroups.values()]
+                resetGroups: [...changedResetGroups.values()],
+                recomputeFromDate: [...saveDateStrings].sort()[0]
             });
         }
 

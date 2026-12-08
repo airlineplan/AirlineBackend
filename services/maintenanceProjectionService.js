@@ -92,6 +92,24 @@ const projectDailyState = (state = {}, { canOperate = true, timeUsage = 0, cycle
     };
 };
 
+const rewindLifetimeState = (baseline, dailyUsage) => {
+    const rewind = (field, usage) => {
+        let counter = toMetric(baseline[field]);
+        for (const day of dailyUsage) {
+            const delta = usage(day);
+            if (counter === null || delta === null) return null;
+            counter = Number((counter - delta).toFixed(2));
+            if (counter < 0) return null;
+        }
+        return counter;
+    };
+    return {
+        tsn: rewind("tsn", day => day.timeUsage),
+        csn: rewind("csn", day => day.cycleUsage),
+        dsn: rewind("dsn", day => day.hasCoverage ? 1 : null)
+    };
+};
+
 const applyMaintenanceEvent = (state = {}, postEventValues = {}) => ({
     ...state,
     ...(Object.prototype.hasOwnProperty.call(postEventValues, "tsoTsr")
@@ -119,6 +137,7 @@ module.exports = {
     assumptionCoversDate,
     getAssumptionUsageForDate,
     projectDailyState,
+    rewindLifetimeState,
     selectAssumptionForDate,
     toDateOnly,
     toMetric

@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const net = require("node:net");
 const mongoose = require("mongoose");
-async function startMongoTestServer({ replicaSet = false } = {}) {
+async function startMongoTestServer({ replicaSet = false, localAdmin } = {}) {
   const port = await new Promise((resolve, reject) => {
     const server = net.createServer(); server.on("error", reject);
     server.listen(0, "127.0.0.1", () => { const value = server.address().port; server.close(() => resolve(value)); });
@@ -13,6 +13,7 @@ async function startMongoTestServer({ replicaSet = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "airline-maintenance-mongo-"));
   const args = ["--dbpath", directory, "--port", String(port), "--bind_ip", "127.0.0.1", "--quiet"];
   if (process.platform !== "win32") args.push("--nounixsocket");
+  if (localAdmin) args.push("--auth");
   if (replicaSet) args.push("--replSet", "maintenancePlanningTest");
   const processHandle = spawn(fs.existsSync("/usr/bin/mongod") ? "/usr/bin/mongod" : "mongod", args, { stdio: "ignore", windowsHide: true });
   const close = async () => {
@@ -26,6 +27,15 @@ async function startMongoTestServer({ replicaSet = false } = {}) {
   try {
     await Promise.race([mongoose.connect(`mongodb://127.0.0.1:${port}/maintenancePlanningTest?directConnection=true`, { serverSelectionTimeoutMS: 15000, autoCreate: false, autoIndex: false }),
       new Promise((resolve, reject) => { processHandle.once("error", reject); processHandle.once("exit", code => reject(new Error(`MongoDB exited (${code})`))); })]);
+    if (localAdmin) {
+      const { username, password } = localAdmin;
+      await mongoose.connection.db.admin().command({ createUser: username, pwd: password, roles: ["root"] });
+      await mongoose.disconnect();
+      await mongoose.connect(
+        `mongodb://${encodeURIComponent(username)}:${encodeURIComponent(password)}@127.0.0.1:${port}/maintenancePlanningTest?directConnection=true&authSource=admin`,
+        { serverSelectionTimeoutMS: 15000, autoCreate: false, autoIndex: false }
+      );
+    }
     if (replicaSet) {
       await mongoose.connection.db.admin().command({ replSetInitiate: { _id: "maintenancePlanningTest", members: [{ _id: 0, host: `127.0.0.1:${port}` }] } });
       const deadline = Date.now() + 15000;

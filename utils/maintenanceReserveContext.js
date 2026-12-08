@@ -1,6 +1,6 @@
-const AircraftOnwing = require("../model/aircraftOnwing");
-const Fleet = require("../model/fleet");
+const Assignment = require("../model/assignment");
 const MaintenanceReserve = require("../model/maintenanceReserveSchema");
+const { loadOwnershipCache } = require("../services/utilisationOwnership");
 const {
   normalizeAircraftOnwing,
   normalizeFleetRows,
@@ -12,12 +12,6 @@ const toValidDate = (value) => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? null : date;
 };
-
-const getLatestFlightDate = (flights = []) => flights.reduce((latest, flight) => {
-  const date = toValidDate(flight?.date);
-  if (!date) return latest;
-  return !latest || date > latest ? date : latest;
-}, null);
 
 const getReserveUpperBound = (latestFlightDate) => {
   if (!latestFlightDate) return null;
@@ -33,34 +27,30 @@ const getReserveUpperBound = (latestFlightDate) => {
 };
 
 const buildMaintenanceReserveContext = async (userId, flights = []) => {
-  const latestFlightDate = getLatestFlightDate(flights);
-  if (!latestFlightDate) {
-    return {
-      aircraftOnwing: [],
-      fleet: [],
-      maintenanceReserveSchedule: [],
-    };
+  let firstFlightDate = null, latestFlightDate = null;
+  for (const flight of flights) {
+    const date = toValidDate(flight.date);
+    if (!date) continue;
+    if (!firstFlightDate || date < firstFlightDate) firstFlightDate = date;
+    if (!latestFlightDate || date > latestFlightDate) latestFlightDate = date;
   }
-
   const reserveUpperBound = getReserveUpperBound(latestFlightDate);
-  const [aircraftOnwingRows, fleetRows, maintenanceReserveRows] = await Promise.all([
-    AircraftOnwing.find({ userId, date: { $lte: latestFlightDate } })
-      .select("date msn pos1Esn pos2Esn apun")
-      .sort({ date: 1, msn: 1, _id: 1 })
-      .lean(),
-    Fleet.find({ userId })
-      .select("regn sn mtow entry exit variant category")
-      .sort({ entry: 1, exit: 1, _id: 1 })
-      .lean(),
-    MaintenanceReserve.find({ userId, date: { $lte: reserveUpperBound } })
+  const [ownership, maintenanceReserveRows, cycleAssignments] = await Promise.all([
+    loadOwnershipCache(userId),
+    reserveUpperBound ? MaintenanceReserve.find({ userId, date: { $lte: reserveUpperBound } })
       .select("date msn mrAccId acftReg rate contribution ccy driver driverVal")
       .sort({ date: 1, msn: 1, mrAccId: 1, _id: 1 })
-      .lean(),
+      .lean() : [],
+    firstFlightDate ? Assignment.find({
+      userId, date: { $gte: firstFlightDate, $lte: latestFlightDate }, isValid: { $ne: false }, "metrics.cycles": { $gt: 0 },
+    }).select("date flightNumber aircraft source metrics.cycles").lean() : [],
   ]);
 
   return {
-    aircraftOnwing: normalizeAircraftOnwing(aircraftOnwingRows),
-    fleet: normalizeFleetRows(fleetRows),
+    aircraftOnwing: normalizeAircraftOnwing(ownership.onwings),
+    fleet: normalizeFleetRows(ownership.fleet),
+    reserveOwnership: ownership,
+    cycleAssignments,
     maintenanceReserveSchedule: normalizeMaintenanceReserveSchedule(maintenanceReserveRows),
   };
 };

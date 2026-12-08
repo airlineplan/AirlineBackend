@@ -15,6 +15,7 @@ const MaintenanceReserveScheduleRowSchema = new mongoose.Schema({
   generatedRate: Number,
   generatedDriverValue: Number,
   generatedContribution: Number,
+  utilisationStatus: { type: String, enum: ["recorded", "zero", "spare", "missing", "unresolved", "partial"] },
   invoiceLocked: { type: Boolean, default: false },
   invoiceId: String,
   invoiceFileName: String,

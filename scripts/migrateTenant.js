@@ -1,6 +1,6 @@
 require("dotenv").config();
 
-const { connectDatabase, disconnectDatabase } = require("../config/db");
+const { connectDatabase, disconnectDatabase, formatMongoError } = require("../config/db");
 const { registerModels } = require("../services/migrations/registerModels");
 const { runMigrations } = require("../services/migrations/runMigrations");
 
@@ -18,7 +18,7 @@ const main = async () => {
 main()
   .then(disconnectDatabase)
   .catch(async (error) => {
-    console.error("Tenant migration failed", error);
+    console.error("Tenant migration failed:", formatMongoError(error));
     await disconnectDatabase();
     process.exit(1);
   });

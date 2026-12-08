@@ -8,6 +8,7 @@
 
 const { lookupSeverityRate } = require("./severityMatrix");
 const { COST_COMPONENTS } = require("./costFields");
+const { buildOwnershipCache, resolveFromCache, partKey } = require("../services/utilisationOwnership");
 const {
   normalizeCurrencyCode: normalizeFxCurrencyCode,
   normalizeDateKey: normalizeFxDateKey,
@@ -191,6 +192,8 @@ const normalizeMetric = (value) => {
   return raw;
 };
 
+const normalizeReserveDriver = value => ["CYCLE", "CYCLES"].includes(normalize(value)) ? "CYCLES" : normalizeMetric(value);
+
 const normalizeCostCodeId = (value) => normalize(value).replace(/[^A-Z0-9]/g, "");
 
 const DEFAULT_NAV_MTOW_TIERS = [73000, 77000, 78000, 79000];
@@ -226,7 +229,7 @@ const getFlightMonthNumber = (flight) => {
   return date ? date.getUTCMonth() + 1 : 0;
 };
 const getFlightRegistration = (flight) => normalize(flight?.aircraft?.registration || flight?.acftRegn || flight?.registration);
-const getFlightMsn = (flight) => normalize(flight?.aircraft?.msn ?? flight?.msn);
+const getFlightMsn = (flight) => normalize(flight?.aircraft?.msn) || normalize(flight?.msn);
 const getFlightVariant = (flight) => normalize(flight?.variant);
 const getFlightAircraftKey = (flight) => (
   getFlightRegistration(flight) ||
@@ -1098,7 +1101,7 @@ const normalizeLeasedReserve = (rows = []) => rows.map((row) => ({
   setRateType: row.setRateType === "SM" ? "SM" : "VALUE",
   asOnDate: pick(row, ["asOnDate", "date", "fromDate"]),
   ccy: normalize(pick(row, ["ccy", "currency"])),
-  driver: normalizeMetric(pick(row, ["driver"])),
+  driver: normalizeReserveDriver(pick(row, ["driver"])),
   annualEscl: toNumber(pick(row, ["annualEscl", "annualEscalation", "escl"])),
   annualEscalation: toNumber(pick(row, ["annualEscalation", "annualEscl", "escl"])),
   anniversary: pick(row, ["anniversary", "anniversaryDate", "anniversaryDt"]),
@@ -1145,7 +1148,7 @@ const normalizeMaintenanceReserveSchedule = (rows = []) => rows.map((row) => ({
   closingBal: toNumber(pick(row, ["closingBal", "closingBalance", "balance"])),
   balance: toNumber(pick(row, ["balance", "closingBalance", "closingBal"])),
   ccy: normalize(pick(row, ["ccy", "currency"])),
-  driver: normalizeMetric(pick(row, ["driver"])),
+  driver: normalizeReserveDriver(pick(row, ["driver"])),
   source: normalize(pick(row, ["source"])),
   sourceEventId: pick(row, ["sourceEventId", "eventId", "maintenanceEventId"]),
   transactionType: pick(row, ["transactionType", "type"]),
@@ -1229,7 +1232,7 @@ const getEscalationFactor = (setting, date) => getEscalatedReserveRate({ ...sett
 const generateMonthlyDates = (asOnDateValue, endDateValue) => {
   const asOnDate = parseDate(asOnDateValue);
   const endDate = parseDate(endDateValue);
-  if (!asOnDate || !endDate) return [];
+  if (!asOnDate || !endDate || endDate < asOnDate) return [];
   const dates = [];
   const finalPostingDate = endDate.getUTCDate() === 1
     ? new Date(Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), 1))
@@ -1244,15 +1247,16 @@ const generateMonthlyDates = (asOnDateValue, endDateValue) => {
   return dates;
 };
 
-const getPreviousUtilisationPeriod = (scheduleDateValue, asOnDateValue) => {
+const getPreviousUtilisationPeriod = (scheduleDateValue, asOnDateValue, endDateValue) => {
   const scheduleDate = parseDate(scheduleDateValue);
-  const asOnDate = parseDate(asOnDateValue);
+  const asOnDate = parseDate(toDayKey(asOnDateValue));
   if (!scheduleDate || !asOnDate) return { from: null, to: null };
   const previousMonthStart = new Date(Date.UTC(scheduleDate.getUTCFullYear(), scheduleDate.getUTCMonth() - 1, 1));
   const previousMonthEnd = new Date(Date.UTC(scheduleDate.getUTCFullYear(), scheduleDate.getUTCMonth(), 0));
+  const endDate = parseDate(toDayKey(endDateValue));
   return {
     from: asOnDate > previousMonthStart ? asOnDate : previousMonthStart,
-    to: previousMonthEnd,
+    to: endDate && endDate < previousMonthEnd ? endDate : previousMonthEnd,
   };
 };
 
@@ -1443,10 +1447,11 @@ const generateMaintenanceReserveSchedule = (leasedReserveRows = [], existingSche
   });
 
   const deduped = new Map();
+  const existingByIdentity = new Map(existing.map(row => [getScheduleIdentity(row), row]));
   rows.forEach((row) => {
     const key = getScheduleIdentity(row);
     if (!key.replace(/\|/g, "")) return;
-    const previous = existing.find((saved) => getScheduleIdentity(saved) === key);
+    const previous = existingByIdentity.get(key);
     if (previous?.invoiceLocked) {
       Object.assign(row, {
         ...previous, generatedRate: previous.generatedRate ?? row.rate, generatedDriverValue: previous.generatedDriverValue ?? row.driverValue,
@@ -1839,6 +1844,8 @@ const normalizeCostConfig = (config = {}) => {
     __normalized: true,
     ctdByEsn: config.ctdByEsn || {},
     severityMatrices: config.severityMatrices || {},
+    reserveOwnership: config.reserveOwnership,
+    cycleAssignments: config.cycleAssignments || [],
     reportingCurrency: normalize(pick(config, ["reportingCurrency"])) || "INR",
     fxRates: Array.isArray(config.fxRates) ? config.fxRates : [],
     allocationTable: normalizeAllocationTable(config.allocationTable || config.costAllocation || []),
@@ -2055,7 +2062,7 @@ const getLatestAircraftOnwingForFlight = (flight, onwingRows = []) => {
     const rowMsn = normalize(row?.msn);
     const regnMatches = aircraftRegn && rowRegn && rowRegn === aircraftRegn;
     const msnMatches = aircraftMsn && rowMsn && rowMsn === aircraftMsn;
-    if (!regnMatches && !msnMatches) return;
+    if (aircraftMsn && rowMsn ? !msnMatches : !regnMatches) return;
     const rowDate = parseDate(row?.date);
     if (!rowDate || rowDate > flightDate) return;
 
@@ -2075,7 +2082,7 @@ const getLatestAircraftOnwingForFlight = (flight, onwingRows = []) => {
 
 const getFlightSnContext = (flight, onwingRows = []) => {
   const onwing = getLatestAircraftOnwingForFlight(flight, onwingRows);
-  const msn = normalize(onwing?.msn || getFlightMsn(flight));
+  const msn = normalize(getFlightMsn(flight) || onwing?.msn);
   const eng1Esn = normalize(onwing?.pos1Esn || onwing?.eng1Esn || flight?.eng1Esn);
   const eng2Esn = normalize(onwing?.pos2Esn || onwing?.eng2Esn || flight?.eng2Esn);
   const apun = normalize(onwing?.apun || flight?.apun);
@@ -2098,25 +2105,81 @@ const applySnContext = (flight, config = {}) => {
   flight.snList = context.snList;
 };
 
-const reserveSettingMatchesFlight = (row, flight, snList = []) => {
+const normalizeReserveSerial = value => normalize(value).replace(/^0+(?=\d+$)/, "");
+
+const buildReserveUtilisationContext = (config) => {
+  const storedOwnership = config.reserveOwnership;
+  const aircraftByRegistration = new Map();
+  for (const asset of storedOwnership?.fleet || []) {
+    if (!asset.regn || !asset.sn || (asset.category && asset.category !== "Aircraft")) continue;
+    const regn = normalize(asset.regn);
+    if (!aircraftByRegistration.has(regn)) aircraftByRegistration.set(regn, []);
+    aircraftByRegistration.get(regn).push(asset);
+  }
+  const msnForRegistration = (registration, date) => {
+    const candidates = (aircraftByRegistration.get(registration) || []).filter(asset =>
+      (!asset.entry || toDayKey(asset.entry) <= date) && (!asset.exit || toDayKey(asset.exit) >= date));
+    const msns = new Set(candidates.map(asset => normalizeReserveSerial(asset.sn)));
+    return msns.size === 1 ? msns.values().next().value : "";
+  };
+  const flightMsn = (flight, date) => normalizeReserveSerial(getFlightMsn(flight))
+    || msnForRegistration(getFlightRegistration(flight), date);
+  const ownership = storedOwnership && config.aircraftOnwing?.length
+    ? buildOwnershipCache({
+      ...storedOwnership,
+      onwings: config.aircraftOnwing.map(row => ({
+        ...row, msn: row.msn || msnForRegistration(row.acftRegn, toDayKey(row.date)),
+      })),
+    })
+    : storedOwnership;
+  const cyclesByFlight = new Map();
+  const assignmentKey = (date, msn, flight, source) => JSON.stringify([date, msn, normalize(flight), source]);
+  for (const row of config.cycleAssignments || []) {
+    const key = assignmentKey(toDayKey(row.date), flightMsn(row, toDayKey(row.date)), row.flightNumber, row.source === "ACTUALS" ? "Actual" : "Planned");
+    cyclesByFlight.set(key, row.metrics.cycles);
+  }
+  const cycles = flight => {
+    const date = toDayKey(flight.date);
+    return cyclesByFlight.get(assignmentKey(date, flightMsn(flight, date), flight.flight, flight.category === "Actual" ? "Actual" : "Planned"));
+  };
+  const owner = (setting, date) => {
+    const sn = normalizeReserveSerial(setting.sn);
+    if (!ownership || !sn) return null;
+    const identities = ownership.partNumbersBySn.get(sn);
+    const hasPart = identities?.has(partKey(setting.pn, sn));
+    if (identities?.size && !hasPart && (setting.pn || identities.size > 1)
+      && !ownership.aircraftMsns.has(sn)) return { status: "unresolved" };
+    if (!hasPart && !ownership.aircraftMsns.has(sn) && !ownership.eventsBySn.has(sn)
+      && !ownership.resetsBySn.has(sn) && !ownership.hostsByWingSerial.has(sn)) return null;
+    return resolveFromCache({ sn, pn: setting.pn, date, cache: ownership });
+  };
+  return { owner, flightMsn, cycles };
+};
+
+const reserveSettingMatchesFlight = (row, flight, onwing, utilisation, date = toDayKey(flight.date), owner = utilisation.owner(row, date)) => {
   const rowSn = normalize(row?.sn);
   const acftReg = getFlightRegistration(flight);
   const pn = getFlightPartNumber(flight);
-  const flightDate = getFlightDate(flight);
-  if (!isWithinRange(flightDate, row?.asOnDate, row?.endDate)) return false;
-  if (rowSn && snList.includes(rowSn)) return true;
-  if (rowSn && !snList.includes(rowSn)) return false;
+  const from = toDayKey(row.asOnDate), to = toDayKey(row.endDate);
+  if (!date || (from && date < from) || (to && date > to)) return false;
+  if (owner) return owner.status === "installed" && owner.rootMsn === utilisation.flightMsn(flight, date);
+  if (rowSn) {
+    return getFlightSnContext(flight, onwing).snList.some(sn => normalizeReserveSerial(sn) === normalizeReserveSerial(rowSn));
+  }
   if (!matchesOptional(row?.acftRegn, acftReg)) return false;
   if (!matchesOptional(row?.pn, pn)) return false;
   return Boolean(row?.acftRegn || row?.pn || row?.mrAccId);
 };
 
-const getMaintenanceReserveDriverValue = (driverValue, flight) => {
-  const driver = normalizeMetric(driverValue);
-  if (driver === "BH") return toNumber(flight?.bh);
-  if (driver === "FH") return toNumber(flight?.fh);
+const getMaintenanceReserveDriverValue = (driverValue, flight, utilisation) => {
+  const driver = normalizeReserveDriver(driverValue);
   if (driver === "DEPARTURES") return 1;
-  if (driver === "APUHR") return toNumber(flight?.apuHours || flight?.apuHr || flight?.apuHrs);
+  if (driver === "CYCLES") return utilisation.cycles(flight) ?? null;
+  const field = { BH: ["bh"], FH: ["fh"], APUHR: ["apuHours", "apuHr", "apuHrs"] }[driver];
+  if (field) {
+    const raw = pick(flight, field);
+    return raw !== "" && Number.isFinite(Number(raw)) ? Number(raw) : null;
+  }
   return getFlightEffectiveFt(flight);
 };
 
@@ -2189,18 +2252,40 @@ const getOpeningBalanceExpenseRows = (settings = [], scheduleRows = []) => {
   return openingRows;
 };
 
-const getFlightsForReserveScheduleRow = (flights = [], setting = {}, row = {}, aircraftOnwing = []) => {
-  if (normalize(row.transactionType) !== "MONTHLY CONTRIBUTION") return [];
-  const rowDate = parseDate(row.date);
-  if (!rowDate) return [];
-  const period = getPreviousUtilisationPeriod(rowDate, setting.asOnDate);
+const indexReserveFlights = (flights, utilisation) => {
+  const byDay = new Map(), seen = new Set();
+  for (const flight of flights) {
+    const date = toDayKey(flight.date);
+    if (!date || normalize(flight.category) === "INVOICED") continue;
+    const msn = utilisation.flightMsn(flight, date);
+    const aircraft = msn || getFlightRegistration(flight);
+    const key = flight.flight && aircraft && JSON.stringify([date, aircraft, normalize(flight.flight),
+      normalize(flight.depStn), normalize(flight.arrStn), normalize(flight.std)]);
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    if (!byDay.has(date)) byDay.set(date, { flights: [], byMsn: new Map() });
+    const day = byDay.get(date);
+    day.flights.push(flight);
+    if (!day.byMsn.has(msn)) day.byMsn.set(msn, []);
+    day.byMsn.get(msn).push(flight);
+  }
+  return byDay;
+};
 
-  return (Array.isArray(flights) ? flights : []).filter((flight) => {
-    const flightDate = getFlightDate(flight);
-    if (!flightDate || !period.from || !period.to || flightDate < period.from || flightDate > period.to) return false;
-    const snContext = getFlightSnContext(flight, aircraftOnwing);
-    return reserveSettingMatchesFlight(setting, flight, snContext.snList || []);
-  });
+const getFlightsForReserveScheduleRow = (flightIndex, setting, period, onwing, utilisation) => {
+  const matched = [], ownershipStatuses = new Set();
+  for (const cursor = new Date(period.from); period.from && cursor <= period.to; cursor.setUTCDate(cursor.getUTCDate() + 1)) {
+    const date = toDayKey(cursor);
+    const owner = utilisation.owner(setting, date);
+    if (owner) ownershipStatuses.add(owner.status);
+    const day = flightIndex.get(date);
+    if (!day || (owner && owner.status !== "installed")) continue;
+    const candidates = owner?.status === "installed" ? day.byMsn.get(owner.rootMsn) || [] : day.flights;
+    for (const flight of candidates) {
+      if (reserveSettingMatchesFlight(setting, flight, onwing, utilisation, date, owner)) matched.push(flight);
+    }
+  }
+  return { matched, ownershipStatuses };
 };
 
 const generateMaintenanceReserveScheduleWithContributions = (
@@ -2212,23 +2297,28 @@ const generateMaintenanceReserveScheduleWithContributions = (
   const settings = normalizeLeasedReserve(leasedReserveRows);
   const schedule = generateMaintenanceReserveSchedule(settings, existingScheduleRows, config.schMxEvents || config.maintenanceEvents || []);
   const aircraftOnwing = normalizeAircraftOnwing(config.aircraftOnwing || []);
+  const utilisation = buildReserveUtilisationContext(config);
+  const flightIndex = indexReserveFlights(flights, utilisation);
+  const scheduleByAccount = new Map();
+  for (const row of schedule) {
+    const id = normalize(row.mrAccId);
+    if (!scheduleByAccount.has(id)) scheduleByAccount.set(id, []);
+    scheduleByAccount.get(id).push(row);
+  }
 
   settings.forEach((setting) => {
     let previousClosing = toNumber(setting.setBalance);
-    const settingRows = schedule
-      .filter((row) => scheduleRowMatchesReserveSetting(row, setting))
-      .sort((a, b) => (
-        String(a.date || "").localeCompare(String(b.date || "")) ||
-        getScheduleTransactionOrder(a) - getScheduleTransactionOrder(b)
-      ));
+    const settingRows = (scheduleByAccount.get(normalize(setting.mrAccId)) || [])
+      .filter((row) => scheduleRowMatchesReserveSetting(row, setting));
 
     settingRows.forEach((row) => {
       const source = normalize(row.source);
       if (source && source !== "GENERATED") {
         const contribution = toNumber(row.contribution);
         const drawdown = toNumber(row.drawdown || row.mrDrawdown);
-        const openingBalance = toNumber(row.openingBalance || row.openingBal || previousClosing);
-        const closingBalance = toNumber(row.closingBalance || row.closingBal || row.balance || (openingBalance + contribution - drawdown));
+        const openingBalance = previousClosing;
+        const closingBalance = round2(openingBalance + contribution - drawdown);
+        Object.assign(row, { openingBalance, openingBal: openingBalance, closingBalance, closingBal: closingBalance, balance: closingBalance });
         previousClosing = closingBalance;
         return;
       }
@@ -2274,11 +2364,13 @@ const generateMaintenanceReserveScheduleWithContributions = (
         return;
       }
 
-      const driver = normalizeMetric(row.driver || setting.driver);
-      let matchedFlights = getFlightsForReserveScheduleRow(flights, setting, row, aircraftOnwing);
+      const driver = normalizeReserveDriver(row.driver || setting.driver);
+      const period = getPreviousUtilisationPeriod(row.date, setting.asOnDate, setting.endDate);
+      const { matched, ownershipStatuses } = driver === "MONTH" ? { matched: [] }
+        : getFlightsForReserveScheduleRow(flightIndex, setting, period, aircraftOnwing, utilisation);
+      let matchedFlights = matched;
       let rate = getEscalatedReserveRate(setting, row.date);
       if (setting.setRateType === "SM") {
-        const period = getPreviousUtilisationPeriod(row.date, setting.asOnDate);
         const dateKey = toDayKey(period.to);
         const timeline = config.ctdByEsn instanceof Map ? config.ctdByEsn.get(setting.sn) : config.ctdByEsn?.[setting.sn];
         const entries = timeline instanceof Map ? [...timeline] : Object.entries(timeline || {});
@@ -2297,6 +2389,8 @@ const generateMaintenanceReserveScheduleWithContributions = (
         rate = round2(row.smDetail.baseRate * row.smDetail.escalationFactor);
         row.smDetail.finalRate = rate;
       }
+      const driverValues = matchedFlights.map(flight => getMaintenanceReserveDriverValue(driver, flight, utilisation));
+      const recordedValues = driverValues.filter(value => value !== null);
       const driverValue = driver === "MONTH"
         ? getExactExampleMonthlyFactor(
             new Date(Date.UTC(
@@ -2307,11 +2401,22 @@ const generateMaintenanceReserveScheduleWithContributions = (
             setting.asOnDate,
             setting.endDate
           )
-        : matchedFlights.reduce((sum, flight) => sum + getMaintenanceReserveDriverValue(driver, flight), 0);
+        : recordedValues.reduce((sum, value) => sum + value, 0);
+      if (ownershipStatuses) {
+        if (recordedValues.length) {
+          row.utilisationStatus = recordedValues.length < driverValues.length || ownershipStatuses.has("unresolved")
+            ? "partial" : driverValue === 0 ? "zero" : "recorded";
+        } else if (ownershipStatuses.size === 1 && ownershipStatuses.has("spare")) {
+          row.utilisationStatus = "spare";
+        } else {
+          row.utilisationStatus = ownershipStatuses.has("unresolved") || (setting.sn && !ownershipStatuses.size)
+            ? "unresolved" : "missing";
+        }
+      }
       // Sum the same currency-rounded flight charges used by Cost reporting.
       // Keep the duration driver exact through pricing.
       const generatedContribution = driver === "MONTH" ? round2(rate * driverValue)
-        : round2(matchedFlights.reduce((sum, flight) => sum + round2(rate * getMaintenanceReserveDriverValue(driver, flight)), 0));
+        : round2(recordedValues.reduce((sum, value) => sum + round2(rate * value), 0));
       row.generatedRate = rate;
       row.generatedDriverValue = driverValue;
       row.generatedContribution = generatedContribution;
@@ -2356,11 +2461,12 @@ const resolveMaintenanceReserveRate = (flight, config = {}) => {
   const reserveSettings = Array.isArray(config.leasedReserve) ? config.leasedReserve : [];
   const scheduleRows = Array.isArray(config.maintenanceReserveSchedule) ? config.maintenanceReserveSchedule : [];
   const rateDate = getFirstDayOfNextMonth(flightDate);
+  const utilisation = config.reserveUtilisation || buildReserveUtilisationContext(config);
 
   const settingsMatches = reserveSettings.filter((row) => {
     const driver = normalizeMetric(row?.driver);
     if (driver === "MONTH") return false;
-    return reserveSettingMatchesFlight(row, flight, snList);
+    return reserveSettingMatchesFlight(row, flight, config.aircraftOnwing || [], utilisation);
   });
 
   const details = [];
@@ -2374,14 +2480,15 @@ const resolveMaintenanceReserveRate = (flight, config = {}) => {
     if (setting.setRateType === "SM" && schedule?.smDetail?.effectiveDate
       && toDayKey(flightDate) > schedule.smDetail.effectiveDate) return;
     if (schedule?.smDetail?.warning) warnings.push(`MR account ${setting.mrAccId}: ${schedule.smDetail.warning}`);
-    const driver = normalizeMetric(schedule?.driver || setting?.driver);
+    const driver = normalizeReserveDriver(schedule?.driver || setting?.driver);
     const scheduleRate = toNumber(schedule?.invoiceLocked && flight.category !== "Invoiced" ? schedule.generatedRate : schedule?.rate);
     const rate = schedule && (schedule.invoiceLocked || setting.setRateType === "SM") ? scheduleRate
       : scheduleRate > 0 ? scheduleRate : getEscalatedReserveRate(setting, rateDate || flightDate);
     const currency = schedule?.ccy || setting?.ccy || "";
-    const driverValue = getMaintenanceReserveDriverValue(driver, flight);
-    if (driver === "APUHR" && driverValue <= 0) {
-      warnings.push(`No APU hours for MR account ${setting.mrAccId}`);
+    const driverValue = getMaintenanceReserveDriverValue(driver, flight, utilisation);
+    if (driverValue === null) {
+      warnings.push(`Missing ${driver} utilisation for MR account ${setting.mrAccId}`);
+      return;
     }
     const localAmount = round2(rate * driverValue);
     const explicitRccy = toNumber(schedule?.costRCCY || setting?.costRCCY);
@@ -3426,7 +3533,8 @@ const applyTotals = (flight, reportingCurrency) => {
 };
 
 const computeFlightCostsBatch = (inputFlights = [], rawConfig = {}) => {
-  const config = rawConfig?.__normalized ? rawConfig : normalizeCostConfig(rawConfig);
+  const normalized = rawConfig?.__normalized ? rawConfig : normalizeCostConfig(rawConfig);
+  const config = { ...normalized, reserveUtilisation: buildReserveUtilisationContext(normalized) };
 
   const debugCosts = Boolean(rawConfig?.debugCosts || rawConfig?.debug);
   const flights = (inputFlights || []).map((flight) => {

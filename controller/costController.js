@@ -24,7 +24,6 @@ const {
   normalizeTransitMx,
   normalizeAircraftOnwing,
   normalizeMaintenanceReserveSchedule,
-  generateMaintenanceReserveSchedule,
   generateMaintenanceReserveScheduleWithContributions,
   normalizeNavMtowTiers,
   serializeNavigationCostRows,
@@ -351,6 +350,7 @@ exports.saveCostConfig = async (req, res) => {
       normalizeMaintenanceReserveSchedule(configData.maintenanceReserveSchedule || []),
       flightsForSchedule,
       {
+        ...mrScheduleContext,
         ...(await loadSeverityContext(userId, configData, flightsForSchedule)),
         aircraftOnwing: mergeByIdentity(
           normalizedAircraftOnwing,
@@ -438,6 +438,7 @@ exports.getCostConfig = async (req, res) => {
         config.maintenanceReserveSchedule || [],
         flightsForSchedule,
         {
+          ...mrScheduleContext,
           ...(await loadSeverityContext(userId, config, flightsForSchedule)),
           aircraftOnwing: mergeByIdentity(
             config.aircraftOnwing || [],
@@ -486,6 +487,7 @@ exports.generateMaintenanceReserveSchedulePreview = async (req, res) => {
       normalizeMaintenanceReserveSchedule(body.maintenanceReserveSchedule || []),
       flightsForSchedule,
       {
+        ...mrScheduleContext,
         ...(await loadSeverityContext(userId, body, flightsForSchedule)),
         aircraftOnwing: mergeByIdentity(
           normalizedAircraftOnwing,
@@ -513,19 +515,21 @@ const buildGeneratedMaintenanceReserveScheduleForConfig = async (userId, config 
     masterStartDate
   );
   const requestedMrAccId = String(requestBody.mrAccId || "").trim().toUpperCase();
-  const selectedLeasedReserve = requestedMrAccId && !requestBody.regenerateAll
+  const isSingleAccount = requestedMrAccId && !requestBody.regenerateAll;
+  const selectedLeasedReserve = isSingleAccount
     ? allLeasedReserve.filter((row) => String(row?.mrAccId || "").trim().toUpperCase() === requestedMrAccId)
     : allLeasedReserve;
   const selectedIds = new Set(selectedLeasedReserve.map((row) => String(row?.mrAccId || "").trim().toUpperCase()).filter(Boolean));
   const existingSchedule = normalizeMaintenanceReserveSchedule(config.maintenanceReserveSchedule || []);
-  const preservedSchedule = requestedMrAccId && !requestBody.regenerateAll
+  const preservedSchedule = isSingleAccount
     ? existingSchedule.filter((row) => !selectedIds.has(String(row?.mrAccId || "").trim().toUpperCase()))
     : [];
   const generatedSchedule = generateMaintenanceReserveScheduleWithContributions(
     selectedLeasedReserve,
-    existingSchedule,
+    isSingleAccount ? existingSchedule.filter((row) => selectedIds.has(String(row?.mrAccId || "").trim().toUpperCase())) : existingSchedule,
     flightsForSchedule,
     {
+      ...mrScheduleContext,
       ...(await loadSeverityContext(userId, config, flightsForSchedule)),
       aircraftOnwing: mergeByIdentity(
         normalizedAircraftOnwing,

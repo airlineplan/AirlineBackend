@@ -4,7 +4,7 @@ const {
   GetSecretValueCommand,
   SecretsManagerClient,
 } = require("@aws-sdk/client-secrets-manager");
-const { connectDatabase, disconnectDatabase } = require("../config/db");
+const { connectDatabase, disconnectDatabase, formatMongoError } = require("../config/db");
 const {
   createUserRecord,
 } = require("../controller/tenantUserController");
@@ -50,7 +50,7 @@ const main = async () => {
 main()
   .then(disconnectDatabase)
   .catch(async (error) => {
-    console.error("Tenant admin seed failed", error);
+    console.error("Tenant admin seed failed:", formatMongoError(error));
     await disconnectDatabase();
     process.exit(1);
   });

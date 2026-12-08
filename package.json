@@ -10,6 +10,7 @@
     "start:control-plane": "APP_MODE=control-plane node index.js",
     "dev": "nodemon --inspect index.js",
     "migrate:tenant": "node scripts/migrateTenant.js",
+    "validate:star-db": "node scripts/validateStarDatabase.js",
     "seed:tenant-admin": "node scripts/seedTenantAdmin.js",
     "migrate:flights-acft-fh-ft": "node scripts/backfillFlightAcftFhFt.js",
     "migrate:flight-category": "node scripts/backfillFlightCategory.js",

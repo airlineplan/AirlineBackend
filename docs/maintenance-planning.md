@@ -17,6 +17,9 @@ The application code covers T0–T5. Acceptance is not fully signed off: the tar
 - Month-end CTD selects the Severity Matrix column. H:C uses flight FH divided by departures, with Actual flights replacing Planned flights per aircraft/date. Zero departures produce rate zero. Matrix rates between H:C rows use the workbook's average of adjacent rates.
 - Actual uploads can contain some aircraft, and must contain all flown flights for every aircraft/date included. Replacement and rejected-group handling use that scope. Planned aircraft snapshots are retained; subsequent assignment uploads skip covered groups.
 - Uploaded FT supplies FH; missing FT uses the existing taxi-time calculation. Actual flights override ground days for utilisation. Spare parts stop hours/cycles while calendar days continue.
+- Usage-based reserves match the account's PN and SN to dated rotable movements and Set/Reset ownership. Legacy aircraft, engine and APU serials can still match the flight or an on-wing snapshot. A movement takes effect on the next UTC day, consistent with Maintenance Status.
+- Reserve departures count eligible flight legs. The separate Cycles driver uses recorded assignment cycle metrics when available. Maintenance Status can project counters from utilisation assumptions. Reserve billing uses eligible Actual and Planned flights, so an assumption-only period can show a utilisation warning.
+- The reserve schedule posts usage on the first of the following month and clips eligible flight dates to the account window. A 2 March end date permits a 1 April posting for 1–2 March. Rates use the posting date and existing currency-cent rounding, including rounding each flight charge for reconciliation with Cost Analysis.
 - Component cost amounts, CCY and RCCY are available in FLGTs and Excel. Other Mx expense components expose utilisation and allocated monthly amounts while retaining the existing total-cost accounting buckets, so aliases are not counted twice.
 - Dashboard revenue continues to come from Planned POO, labelled in the UI. Actual and Invoiced costs use stored values. Invoiced fields remain zero apart from applied MR contributions.
 - Confirmed invoice contribution controls even when it differs from rate multiplied by utilisation. Reconciliation mismatches warn and apply; no automatic adjustment is made. Planned/Actual continue to use generated values behind invoice locks.
@@ -45,6 +48,27 @@ Paths are relative to the existing authenticated user router. Access uses the ex
 | `POST /maintenance-reserve/invoices/apply` | `{ draftId, acftRegn, msn, month, year, lines: [{ mrAccId, schMxEvent, sn, rate, utilisation, contribution }] }` | `{ invoiceId, checks, status, warning, schedule }` |
 
 Existing FLGTs search, View, List, Dashboard, Cost and Excel export accept `category` with `Planned`, `Actual` or `Invoiced`. The default is Planned. The migration-only `allCategories` option is a model query option, not a public category selection.
+
+The schedule rows returned by `GET /cost-config`, `POST /cost-config`, and `POST /cost-config/maintenance-reserve-schedule/generate` can include `utilisationStatus` on generated usage-based contributions. `recorded` and `zero` describe measured usage, `spare` describes a period wholly off-wing, and `missing`, `unresolved`, and `partial` describe incomplete utilisation or ownership. Numeric fields retain their existing format for API consumers. Cost Inputs shows unavailable amounts separately and identifies balances based on incomplete inputs. Invoice-locked display amounts keep invoice precedence.
+
+### Maintenance Status reporting dates
+
+`GET /maintenance/dashboard?date=YYYY-MM-DD` selects the latest Set/Reset at
+or before the requested UTC reporting day. The status is end-of-day. A saved
+status takes precedence over a reconstruction. If the first baseline is later,
+the dashboard can reconstruct TSN, CSN and DSN using eligible days after the
+requested date through the baseline date. Actuals take precedence over planned
+flights on the same aircraft and day. Recorded ground days and dated spare
+ownership provide evidence of zero use. Forecast assumptions alone do not
+establish historic usage. The dashboard leaves overhaul and replacement counters
+unavailable when reversing a baseline and requires a saved status when an event
+interrupts the interval.
+
+Rows include `statusSource` (`recorded`, `projected`, `historical`,
+`historical-planned`, or `unavailable`) and a `statusMessage` where needed.
+Historical reconstruction is read-only. Saving a different Set/Reset date
+creates a dated baseline and recomputes forward from the edited date while
+preserving the earlier baseline and derived snapshots.
 
 ## Validation and remaining acceptance work
 
