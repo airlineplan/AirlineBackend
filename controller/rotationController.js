@@ -66,25 +66,69 @@ const {
   isValidDepStn
 } = require('./controllerUtils');
 
-const createNewFlights = async (userId, flightNumber, depStn, std, sta, arrStn, variant, dates, rotationNumber) => {
+const { loadStations, prepareSchedule } = require("../services/plannedSchedule");
+const { dateKey, formatMinutes, instantAtStation, normalizeStationCode, parseClock, ScheduleValidationError, stationLocalInstant, stationZone } = require("../utils/scheduleTimes");
 
-  const newFlights = dates.map(date => ({
-    userId,
-    flight: flightNumber,
-    depStn,
-    std,
-    sta,
-    arrStn,
-    variant,
-    date: date,
-    day: new Date(date).toLocaleDateString('en-US', { weekday: 'short' }),
-    rotationNumber,
-  }));
+function shiftRotationDays(schedule, days) {
+  const shift = (value) => moment.utc(value).add(days, "days").format("YYYY-MM-DD");
+  return {
+    effFromDt: shift(schedule.effFromDt),
+    effToDt: shift(schedule.effToDt),
+    dow: [...String(schedule.dow)].map((value) => ((Number(value) - 1 + days) % 7 + 7) % 7 + 1).sort().join(""),
+  };
+}
 
-  await Flights.insertMany(newFlights);
-  // await populateNetworkTable(newFlights);
-};
-const eraseAndRepopulateMasterTable = async (req, res, userId, arrStn, bt, depNumber, depStn, datesInRange, flightNumber, std, sta, variant, rotationNumber, existingFlights) => {
+async function prepareRotationLeg(body, userId) {
+  const stations = await loadStations(userId);
+  const schedule = {
+    ...body, flight: body.flightNumber,
+    effFromDt: body.effFromDate ?? body.effFromDt, effToDt: body.effToDate ?? body.effToDt,
+  };
+  const base = prepareSchedule(schedule, stations);
+  let rotationDayOffset = 0;
+  const prior = Number(body.depNumber) > 1
+    ? await RotationDetails.findOne({ userId, rotationNumber: body.rotationNumber, depNumber: String(Number(body.depNumber) - 1) }).lean()
+    : null;
+  if (prior?.arrStn === normalizeStationCode(body.depStn)) {
+    const priorDayOffset = prior.rotationDayOffset ?? 0;
+    const previous = prepareSchedule({ ...prior, flight: prior.flightNumber, variant: prior.variant || body.variant,
+      ...shiftRotationDays(schedule, priorDayOffset) }, stations);
+    const station = stationZone(stations.get(normalizeStationCode(prior.arrStn)));
+    const turnMinutes = parseClock(prior.gt || "00:00");
+    if (turnMinutes === null) throw new ScheduleValidationError("The previous leg has an invalid ground time.", "gt");
+    const offsets = new Set();
+    for (let index = 0; index < previous.occurrences.length; index++) {
+      const readyUtc = previous.occurrences[index].arrivalUtc.getTime() + turnMinutes * 60_000;
+      const ready = instantAtStation(readyUtc, station);
+      const clock = formatMinutes(parseClock(schedule.std));
+      let day = ready.format("YYYY-MM-DD");
+      const proposed = stationLocalInstant(day, clock, station);
+      if (!proposed || proposed.valueOf() < readyUtc) {
+        day = ready.clone().add(1, "day").format("YYYY-MM-DD");
+      }
+      offsets.add(moment.utc(day).diff(moment.utc(dateKey(base.occurrences[index].date)), "days"));
+    }
+    if (offsets.size !== 1) {
+      throw new ScheduleValidationError("This rotation crosses a clock change that changes the departure day. Split the effective dates for this leg.", "effFromDate");
+    }
+    [rotationDayOffset] = offsets;
+  }
+  const shifted = shiftRotationDays(schedule, rotationDayOffset);
+  const plan = prepareSchedule({ ...schedule, ...shifted }, stations, { sta: body.sta, arrivalDayOffset: body.arrivalDayOffset });
+  const groundMinutes = parseClock(body.gt || "00:00");
+  if (groundMinutes === null) throw new ScheduleValidationError("Enter ground time in HH:MM.", "gt");
+  const ready = instantAtStation(plan.first.arrivalUtc.getTime() + groundMinutes * 60_000,
+    stationZone(stations.get(plan.fields.arrStn)));
+  return {
+    ...body, ...plan.fields, ...shifted, rotationDayOffset, variant: plan.schedule.variant,
+    effFromDate: shifted.effFromDt, effToDate: shifted.effToDt,
+    nextDepartureLocal: ready.format("HH:mm"),
+    operatingDate: dateKey(plan.first.date),
+    varies: plan.occurrences.some((row) => row.sta !== plan.first.sta || row.arrivalDayOffset !== plan.first.arrivalDayOffset),
+  };
+}
+
+const eraseAndRepopulateMasterTable = async (req, res, userId, arrStn, bt, depNumber, depStn, datesInRange, flightNumber, std, variant, rotationNumber, existingFlights) => {
   try {
 
 
@@ -97,7 +141,6 @@ const eraseAndRepopulateMasterTable = async (req, res, userId, arrStn, bt, depNu
       date: { $in: datesInRange },
       flight: flightNumber,
       std,
-      sta,
       variant,
     });
 
@@ -124,7 +167,6 @@ const eraseAndRepopulateMasterTable = async (req, res, userId, arrStn, bt, depNu
       date: { $in: datesInRange },
       flight: flightNumber,
       std,
-      sta,
       variant,
     });
 
@@ -195,6 +237,9 @@ const addRotationDetails = async (req) => {
       bt,
       variant,
       sta,
+      arrivalDayOffset: req.body.arrivalDayOffset,
+      rotationDayOffset: req.body.rotationDayOffset,
+      nextDepartureLocal: req.body.nextDepartureLocal,
       domIntl,
       gt,
       arrStn,
@@ -427,6 +472,7 @@ const addRotationDetailsFlgtChange = async (req, res) => {
   try {
 
     const userId = req.user.id;
+    req.body = await prepareRotationLeg(req.body, userId);
     const {
       arrStn,
       bt,
@@ -437,7 +483,6 @@ const addRotationDetailsFlgtChange = async (req, res) => {
       effToDate,
       flightNumber,
       rotationNumber,
-      sta,
       std,
       variant,
     } = req.body;
@@ -486,7 +531,6 @@ const addRotationDetailsFlgtChange = async (req, res) => {
       date: { $in: datesInRange },
       flight: flightNumber,
       std,
-      sta,
       variant,
     });
 
@@ -585,7 +629,7 @@ const addRotationDetailsFlgtChange = async (req, res) => {
       // Case C: Rows found on at least one date — erase and repopulate
       const result = await eraseAndRepopulateMasterTable(
         req, res, userId, arrStn, bt, depNumber, depStn,
-        datesInRange, flightNumber, std, sta, variant,
+        datesInRange, flightNumber, std, variant,
         rotationNumber, existingFlights
       );
 
@@ -601,6 +645,7 @@ const addRotationDetailsFlgtChange = async (req, res) => {
     }
 
   } catch (error) {
+    if (error instanceof ScheduleValidationError) return res.status(400).json({ message: error.message, field: error.field });
     console.error('Error modifying flights:', error);
     await rollbackSavedRotationDetails();
     return res.status(500).json({ success: false, message: 'An error occurred while modifying flights.' });
@@ -917,6 +962,7 @@ const deletePrevInRotation = async (req, res) => {
 };
 
 module.exports = {
+  prepareRotationLeg,
   deleteRotation,
   singleRotationDetail,
   getRotations,

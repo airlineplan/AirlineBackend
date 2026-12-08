@@ -8,6 +8,7 @@ const Sector = require("../model/sectorSchema");
 const Assignment = require("../model/assignment");
 const { calculateBH_FH, timeStrToMinutes } = require("../utils/calculateFlightHours");
 const { parseActualRows } = require("../utils/actualsFormat");
+const { flightTrafficMetrics } = require("../utils/trafficMetrics");
 const { refreshMaintenanceReserves, recalculateActualCosts } = require("./maintenanceReserveRecalculation");
 const key = (date) => moment.utc(date).format("YYYY-MM-DD");
 const norm = (value) => String(value ?? "").trim().toUpperCase();
@@ -50,10 +51,10 @@ async function importActuals({ userId, rawRows, actualUploadId = crypto.randomUU
       userId, date: row.date, day: moment.utc(row.date).format("ddd"), flight: row.flight,
       depStn: row.depStn, arrStn: row.arrStn, std: row.std, sta: row.sta, bt: row.bt,
       ft: row.ft || fallbackMetrics.ft, sector: `${row.depStn}-${row.arrStn}`, domIntl: row.domIntl,
-      rotationNumber: row.rotationNumber, seats: row.seats, CargoCapT: row.CargoCapT, pax: row.pax, CargoT: row.CargoT,
+      rotationNumber: row.rotationNumber, CargoCapT: row.CargoCapT, CargoT: row.CargoT,
       bh: timeStrToMinutes(row.bt) / 60, fh: row.ft ? timeStrToMinutes(row.ft) / 60 : fallbackMetrics.fh,
-      paxLF: row.seats ? row.pax / row.seats * 100 : 0, dist,
-      ask: dist == null ? null : row.seats * dist, rsk: dist == null ? null : row.pax * dist,
+      paxLF: row.seats ? row.pax / row.seats * 100 : 0,
+      ...flightTrafficMetrics({ ...row, dist, category: "Actual" }),
       cargoAtk: dist == null ? null : row.CargoCapT * dist, cargoRtk: dist == null ? null : row.CargoT * dist,
       variant, acftType: variant, importWarnings,
       aircraft: { registration: row.acft, ...(aircraft && Number.isFinite(Number(aircraft.sn)) ? { msn: Number(aircraft.sn) } : {}) },

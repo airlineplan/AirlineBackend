@@ -23,6 +23,7 @@ const Connections = require("../model/connectionSchema");
 const CostConfig = require("../model/costConfigSchema");
 const { normalizeCostConfig, computeCategoryFlightCostsBatch: computeFlightCostsBatch } = require("../utils/costLogic");
 const { categoryFilter } = require("../utils/flightCategory");
+const { flightTrafficMetrics } = require("../utils/trafficMetrics");
 const { withActualsReferenceData } = require("../utils/actualsReferenceData");
 const { buildMaintenanceReserveContext } = require("../utils/maintenanceReserveContext");
 const { scopedUserQuery } = require("./accessScope");
@@ -183,7 +184,7 @@ const searchFlights = async (req, res) => {
     // Get total count
     const total = await Flights.countDocuments(query);
 
-    res.status(200).json({ data: enrichedData.map(withActualsReferenceData), total });
+    res.status(200).json({ data: enrichedData.map((row) => withActualsReferenceData({ ...row, ...flightTrafficMetrics(row) })), total });
   } catch (error) {
     console.error('Error searching flights:', error);
     res.status(500).json({ message: 'Internal Server Error' });

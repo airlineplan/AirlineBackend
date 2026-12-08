@@ -22,6 +22,10 @@ const rotationDetailsSchema = new mongoose.Schema({
     sta: {
         type: String,
     },
+    arrivalDayOffset: Number,
+    rotationDayOffset: Number,
+    nextDepartureLocal: String,
+    variant: String,
     arrStn: {
         type: String,
     },

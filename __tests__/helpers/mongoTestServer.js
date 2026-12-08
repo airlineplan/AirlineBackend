@@ -34,7 +34,7 @@ async function startMongoTestServer({ replicaSet = false } = {}) {
         await new Promise(resolve => setTimeout(resolve, 100));
       }
     }
-    const indexedModels = new Set(["FLIGHT", "Assignment", "EngineOperatingSetting", "SeverityMatrix", "MaintenanceReserveInvoice", "ActualsImportJob"]);
+    const indexedModels = new Set(["Data", "FLIGHT", "Assignment", "EngineOperatingSetting", "SeverityMatrix", "MaintenanceReserveInvoice", "ActualsImportJob"]);
     for (const model of Object.values(mongoose.models)) {
       await model.createCollection();
       if (indexedModels.has(model.modelName)) await model.createIndexes();

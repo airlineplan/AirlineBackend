@@ -8,6 +8,7 @@ const net = require("node:net");
 const mongoose = require("mongoose");
 const Flight = require("../model/flight");
 const Data = require("../model/dataSchema");
+const Station = require("../model/stationSchema");
 const { CATEGORIES, normalizeCategory, categoryFilter } = require("../utils/flightCategory");
 const { backfillFlightCategory } = require("../scripts/backfillFlightCategory");
 
@@ -249,6 +250,7 @@ test("migration of a legacy-only collection groups entirely as Planned", async (
 
 test("createFlgts FLIGHT_LIMIT ignores Actual and Invoiced rows", async () => {
   await Flight.collection.deleteMany({ category: "Planned" });
+  await Station.insertMany(["DEL", "BOM"].map((stationName) => ({ userId: USER_ID, stationName, stdtz: "UTC+5:30" })));
   const previousLimit = process.env.FLIGHT_LIMIT;
   process.env.FLIGHT_LIMIT = "1";
   try {

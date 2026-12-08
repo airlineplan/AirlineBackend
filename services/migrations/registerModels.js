@@ -7,7 +7,7 @@ const registerModels = () => {
     .filter((fileName) => fileName.endsWith(".js"))
     .filter(
       (fileName) =>
-        !["tenantSchema.js", "controlPlaneCounterSchema.js"].includes(fileName)
+        !["tenantSchema.js", "controlPlaneCounterSchema.js", "utilisationSchema.js"].includes(fileName)
     )
     .forEach((fileName) => {
       require(path.join(modelDirectory, fileName));

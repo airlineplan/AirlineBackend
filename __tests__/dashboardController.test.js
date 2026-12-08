@@ -80,7 +80,7 @@ async function connectMongo() {
     "--dbpath", dbPath,
     "--port", String(port),
     "--bind_ip", "127.0.0.1",
-    "--nounixsocket",
+    ...(process.platform === "win32" ? [] : ["--nounixsocket"]),
     "--quiet",
   ], { stdio: ["ignore", "ignore", "ignore"] });
   await waitForPortOpen(port);

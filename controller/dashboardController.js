@@ -36,6 +36,9 @@ const { createDateRangeIndex } = require("../utils/dateRangeIndex");
 
 moment.tz.setDefault("America/New_York");
 
+const { summarizeTraffic } = require("../utils/trafficMetrics");
+const { dateKey: scheduleDateKey } = require("../utils/scheduleTimes");
+
 const mergeByIdentity = (primaryRows = [], fallbackRows = [], keyBuilder = (row) => JSON.stringify(row)) => {
   const seen = new Set();
   const merged = [];
@@ -1104,12 +1107,13 @@ const buildDashboardQueries = ({ userId, label, filters }) => {
 
 const buildDashboardPeriods = (startDate, endDate, periodicity) => {
   if (!startDate || !endDate) return [];
-  if (periodicity === "monthly") return generateLastDayOfMonths(startDate, endDate);
-  if (periodicity === "quarterly") return generateQuarterlyDates(startDate, endDate);
-  if (periodicity === "annually") return generateAnnualDates(startDate, endDate);
-  if (periodicity === "weekly") return generateWeeklyDates(startDate, endDate);
-  if (periodicity === "daily") return generateDailyDates(startDate, endDate);
-  return generateWeeklyDates(startDate, endDate);
+  const unit = { daily: "day", monthly: "month", quarterly: "quarter", annually: "year" }[periodicity] || "isoWeek";
+  const end = moment.utc(endDate);
+  const periods = [];
+  for (const period = moment.utc(startDate).startOf(unit); period.isSameOrBefore(end); period.add(1, unit)) {
+    periods.push(period.clone().endOf(unit).startOf("day").toDate());
+  }
+  return periods;
 };
 
 const getPeriodStartForDashboard = (periodEndDate, periodicity) => {
@@ -1119,7 +1123,7 @@ const getPeriodStartForDashboard = (periodEndDate, periodicity) => {
     return new Date(Date.UTC(periodEndDate.getUTCFullYear(), quarterStartMonth, 1));
   }
   if (periodicity === "annually") return new Date(Date.UTC(periodEndDate.getUTCFullYear(), 0, 1));
-  if (periodicity === "weekly") {
+  if (periodicity !== "daily") {
     const dayOfWeek = getUtcDayOfWeek(periodEndDate);
     const daysUntilMonday = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
     return startOfUtcDay(addUtcDays(periodEndDate, -daysUntilMonday));
@@ -1398,6 +1402,11 @@ const getDashboardData = async (req, res) => {
 
     const periodicity = normalizeSingleQueryValue(req.query.periodicity || "weekly").toLowerCase();
     const label = normalizeSingleQueryValue(req.query.label || "both").toLowerCase();
+    const fromDate = scheduleDateKey(req.query.fromDate);
+    const toDate = scheduleDateKey(req.query.toDate);
+    if ((req.query.fromDate && !fromDate) || (req.query.toDate && !toDate) || (fromDate && toDate && fromDate > toDate)) {
+      return res.status(400).json({ message: "Enter a valid report date range." });
+    }
     const filters = {
       from: normalizeQueryValues(req.query.from),
       to: normalizeQueryValues(req.query.to),
@@ -1428,8 +1437,8 @@ const getDashboardData = async (req, res) => {
       });
     }
 
-    const startDate = startOfUtcDay(new Date(flightRange[0].minDate));
-    const endDate = startOfUtcDay(new Date(flightRange[0].maxDate));
+    const startDate = startOfUtcDay(new Date(fromDate || flightRange[0].minDate));
+    const endDate = startOfUtcDay(new Date(toDate || flightRange[0].maxDate));
     const periodEnds = buildDashboardPeriods(startDate, endDate, periodicity);
 
     await backfillDashboardPooMasterFields(userId);
@@ -1438,6 +1447,7 @@ const getDashboardData = async (req, res) => {
       ...flightsQuery,
       date: { $gte: startDate, $lte: endOfUtcDay(endDate) },
     };
+    if (fromDate || toDate) revenueQuery.date = dashboardFlightsQuery.date;
 
     const [allRevenueRows, rawCostConfig, rawRevenueConfig, fleetRows, flightsForFxDates, allFlightsRaw] = await Promise.all([
       PooTable.find(revenueQuery).lean(),
@@ -1513,24 +1523,13 @@ const getDashboardData = async (req, res) => {
 
       flightsInPeriod.forEach((flight) => addLocalCostExposures(currencyExposureBuckets, flight));
 
-      const departures = flightsInPeriod.length;
-      const stationSet = new Set();
-      flightsInPeriod.forEach((flight) => {
-        const depStn = String(flight.depStn || "").trim();
-        const arrStn = String(flight.arrStn || "").trim();
-        if (depStn) stationSet.add(depStn);
-        if (arrStn) stationSet.add(arrStn);
-      });
-      const destinations = stationSet.size;
-      const seats = sumFlightFields(flightsInPeriod, ["seats"]);
-      const pax = sumFlightFields(flightsInPeriod, ["pax"]);
+      const traffic = summarizeTraffic(flightsInPeriod);
+      const { departures } = traffic;
       const cargoCapT = sumFlightFields(flightsInPeriod, ["cargoCapT", "CargoCapT", "cargoCap"]);
       const cargoT = sumFlightFields(flightsInPeriod, ["cargoT", "CargoT"]);
       const bh = sumFlightFields(flightsInPeriod, ["bh"]);
       const fh = sumFlightFields(flightsInPeriod, ["fh"]);
       const sumOfGcd = sumFlightFields(flightsInPeriod, ["gcd", "sectorGcd", "dist"]);
-      const sumOfask = flightsInPeriod.reduce((total, flight) => total + (pickNumeric(flight, ["ask"]) || (pickNumeric(flight, ["seats"]) * pickNumeric(flight, ["gcd", "sectorGcd", "dist"]))), 0);
-      const sumOfrsk = flightsInPeriod.reduce((total, flight) => total + (pickNumeric(flight, ["rsk", "rpk"]) || (pickNumeric(flight, ["pax"]) * pickNumeric(flight, ["gcd", "sectorGcd", "dist"]))), 0);
       const sumOfcargoAtk = flightsInPeriod.reduce((total, flight) => total + (pickNumeric(flight, ["cargoAtk"]) || (pickNumeric(flight, ["cargoCapT", "CargoCapT", "cargoCap"]) * pickNumeric(flight, ["gcd", "sectorGcd", "dist"]))), 0);
       const sumOfcargoRtk = flightsInPeriod.reduce((total, flight) => total + (pickNumeric(flight, ["cargoRtk"]) || (pickNumeric(flight, ["cargoT", "CargoT"]) * pickNumeric(flight, ["gcd", "sectorGcd", "dist"]))), 0);
       const allFlightsAssignedToRotations =
@@ -1617,12 +1616,7 @@ const getDashboardData = async (req, res) => {
       const grossProfitLossRCCY = fnlRccyTotalRev - totalDocRCCY;
 
       const data = {
-        destinations,
-        departures,
-        seats,
-        pax,
-        paxSF: safePercent(pax, seats),
-        paxLF: safePercent(pax, seats),
+        ...traffic,
         cargoCapT,
         cargoT,
         ct2ctc: safePercent(cargoT, cargoCapT),
@@ -1637,8 +1631,6 @@ const getDashboardData = async (req, res) => {
         seatCapBehindFlgts: 0,
         cargoCapBehindFlgts: 0,
         cargoCapBeyondFlgts: 0,
-        sumOfask,
-        sumOfrsk,
         sumOfcargoAtk,
         sumOfcargoRtk,
         fnlRccyPaxRev,

@@ -23,6 +23,10 @@ const dataHistorySchema = new mongoose.Schema({
     type: String,
     required: true,
   },
+  arrivalDate: String,
+  arrivalDayOffset: Number,
+  departureUtc: Date,
+  arrivalUtc: Date,
   arrStn: {
     type: String,
     required: true,

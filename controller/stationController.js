@@ -22,6 +22,8 @@ const { isValidObjectId, Types } = require("mongoose");
 const Connections = require("../model/connectionSchema");
 const { syncAllPooForUser } = require("./pooController");
 const { revalidateAssignmentsForUser } = require("../utils/assignmentSync");
+const { indexStations, prepareSchedule } = require("../services/plannedSchedule");
+const { normalizeStationCode, ScheduleValidationError, stationZone } = require("../utils/scheduleTimes");
 
 const createConnections = require('../helper/createConnections');
 
@@ -117,6 +119,35 @@ const saveStation = async (req, res) => {
     const { stations, homeTimeZone } = req.body;
     const userId = req.user.id;
     let assignmentInputsChanged = false;
+    const incoming = Array.isArray(stations) ? stations : [];
+    const validationFields = ["stationName", "ianaTimeZone", "stdtz", "dsttz", "nextDSTStart", "nextDSTEnd"];
+    const savedStations = await Stations.find({ userId }).lean();
+    const prospective = new Map(savedStations.map((row) => [String(row._id), row]));
+    const changedCodes = new Set();
+    for (const [index, row] of incoming.entries()) {
+      const saved = prospective.get(String(row._id));
+      if (row._id && !saved) continue;
+      const candidate = { ...saved, ...row, stationName: normalizeStationCode(row.stationName ?? saved?.stationName) };
+      const changed = !saved || validationFields.some((field) => String(candidate[field] ?? "") !== String(saved[field] ?? ""));
+      if (!changed) continue;
+      if ((!saved || candidate.stationName !== normalizeStationCode(saved.stationName)) && !/^[A-Z0-9]{1,4}$/.test(candidate.stationName)) {
+        throw new ScheduleValidationError("Enter a valid station code.", "stationName");
+      }
+      stationZone(candidate);
+      if (!saved && [...prospective.values()].some((station) => normalizeStationCode(station.stationName) === candidate.stationName)) {
+        throw new ScheduleValidationError(`Station ${candidate.stationName} already exists.`, "stationName");
+      }
+      prospective.set(saved ? String(saved._id) : `new:${index}`, candidate);
+      changedCodes.add(candidate.stationName);
+    }
+    const stationMap = indexStations([...prospective.values()]);
+    const codes = [...changedCodes];
+    const schedulesToRefresh = codes.length ? await Data.find({
+      userId,
+      departureUtc: { $type: "date" },
+      $or: [{ depStn: { $in: codes } }, { arrStn: { $in: codes } }],
+    }).lean() : [];
+    const refreshPlans = schedulesToRefresh.map((row) => [row, prepareSchedule(row, stationMap)]);
 
     // Update the home timezone of the user
     const user = await User.findById(userId);
@@ -129,8 +160,15 @@ const saveStation = async (req, res) => {
     const updatedStations = [];
 
     // Iterate over stations array and update each station sequentially
-    for (const stationData of (Array.isArray(stations) ? stations : [])) {
+    for (const stationData of incoming) {
       const { _id, ...updateFields } = stationData;
+      delete updateFields.userId;
+      delete updateFields.freq;
+      if (updateFields.stationName != null) updateFields.stationName = normalizeStationCode(updateFields.stationName);
+      if (!_id) {
+        updatedStations.push(await Stations.create({ ...updateFields, userId, freq: 0 }));
+        continue;
+      }
 
       // Keep taxi times in canonical HH:MM format before persisting.
       if (Object.prototype.hasOwnProperty.call(updateFields, "avgTaxiOutTime")) {
@@ -158,7 +196,6 @@ const saveStation = async (req, res) => {
         (updateFields.avgTaxiOutTime !== undefined && updateFields.avgTaxiOutTime !== existingStation.avgTaxiOutTime) ||
         (updateFields.avgTaxiInTime !== undefined && updateFields.avgTaxiInTime !== existingStation.avgTaxiInTime);
 
-      const validationFields = ["stationName", "stdtz", "dsttz", "nextDSTStart", "nextDSTEnd"];
       const stationValidationChanged = validationFields.some((field) => (
         Object.prototype.hasOwnProperty.call(updateFields, field) &&
         String(updateFields[field] ?? "").trim() !== String(existingStation[field] ?? "").trim()
@@ -193,6 +230,11 @@ const saveStation = async (req, res) => {
       }
     }
 
+    for (const [row, plan] of refreshPlans) {
+      await Data.findOneAndUpdate({ _id: row._id, userId }, { $set: { std: row.std } }, {
+        new: true, skipAssignmentResync: true,
+      }).withSchedulePlan(plan);
+    }
     await syncPooAfterStationChange(userId);
     if (assignmentInputsChanged) {
       await revalidateAssignmentsForUser({ userId });
@@ -201,6 +243,7 @@ const saveStation = async (req, res) => {
     res.status(200).json(updatedStations);
 
   } catch (error) {
+    if (error instanceof ScheduleValidationError) return res.status(400).json({ message: error.message, field: error.field });
     console.error('Error updating stations:', error);
     res.status(500).send('Internal Server Error');
   }

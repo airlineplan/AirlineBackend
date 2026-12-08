@@ -3,7 +3,7 @@
  *
  * Key features:
  * 1. Loads the user's flights once and evaluates each flight's connection
- *    query in memory against flights indexed by departure station and date,
+ *    window against UTC departures indexed by station and traffic type,
  *    instead of issuing one or two MongoDB queries per flight.
  * 2. Writes connections and flight flags in chunked bulk operations.
  * 3. A per-user ConnectionJob row acts as a lock, so repeated or concurrent
@@ -12,13 +12,12 @@
  * 4. Requests wait up to CONNECTION_JOB_WAIT_MS for the build; longer builds
  *    return 202 and clients poll /createConnections/status, so large schedules
  *    no longer hit the load balancer's idle timeout.
- * 5. Restored midnight crossover logic to accurately catch next-day connections.
  */
 
 const mongoose = require('mongoose');
 
-const User = require('../model/userSchema');
-const Stations = require('../model/stationSchema');
+const { loadStations } = require('../services/plannedSchedule');
+const { calculateOccurrence, normalizeStationCode, parseClock, stationZone } = require('../utils/scheduleTimes');
 const Flights = require('../model/flight');
 const Connections = require('../model/connectionSchema');
 const ConnectionJob = require('../model/connectionJob');
@@ -48,47 +47,81 @@ const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
    IN-MEMORY QUERY EVALUATION
 ──────────────────────────────────────────── */
 
-const bucketKey = (depStn, date) => `${depStn}\u0000${new Date(date).getTime()}`;
+const MINUTE = 60_000;
+const trafficType = (value) => String(value ?? "").toLowerCase().includes("intl") ? "intl" : "dom";
+const connectionRules = {
+  "dom-dom": ["ddMinCT", "ddMaxCT"],
+  "dom-intl": ["dInMinCT", "dInMaxCT"],
+  "intl-dom": ["inDMinCT", "inDMaxCT"],
+  "intl-intl": ["inInMinDT", "inInMaxDT"],
+};
 
-const matchesStdRange = (std, range) => (
-  typeof std === 'string' && std >= range.$gte && std <= range.$lte
-);
-
-const isSameDate = (value, date) => (
-  value instanceof Date && value.getTime() === date.getTime()
-);
-
-// Evaluates a query produced by buildDomQuery/buildIntlQuery against a lean
-// flight exactly as MongoDB would: equality on depStn, $ne on arrStn,
-// $regex on domIntl (strings only), string range on std, equality on date.
-function matchesConnectionQuery(candidate, query) {
-  if (candidate.depStn !== query.depStn) return false;
-  if (candidate.arrStn === query.arrStn.$ne) return false;
-  if (typeof candidate.domIntl !== 'string' || !query.domIntl.$regex.test(candidate.domIntl)) return false;
-  if (query.$or) {
-    return query.$or.some((branch) => (
-      matchesStdRange(candidate.std, branch.std) && isSameDate(candidate.date, branch.date)
-    ));
+function firstDepartureAtOrAfter(rows, time) {
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (rows[middle].departure < time) low = middle + 1;
+    else high = middle;
   }
-  return matchesStdRange(candidate.std, query.std) && isSameDate(candidate.date, query.date);
+  return low;
 }
 
-const queryDates = (query) => (query.$or ? query.$or.map((branch) => branch.date) : [query.date]);
+function indexConnectionFlights(flights, stations) {
+  const flightsByStation = new Map();
+  const scheduledFlights = [];
+  let skippedFlights = 0;
+  for (const flight of flights) {
+    const depStn = normalizeStationCode(flight.depStn);
+    const arrStn = normalizeStationCode(flight.arrStn);
+    try {
+      const departureStation = stations.get(depStn);
+      const arrivalStation = stations.get(arrStn);
+      if (departureStation?.conflictingTimeZones || arrivalStation?.conflictingTimeZones) {
+        skippedFlights++;
+        continue;
+      }
+      const timing = flight.departureUtc && flight.arrivalUtc
+        ? flight
+        : calculateOccurrence(flight, stationZone(departureStation, depStn), stationZone(arrivalStation, arrStn));
+      const item = {
+        flight, depStn, arrStn, arrivalStation, type: trafficType(flight.domIntl),
+        departure: timing.departureUtc.getTime(), arrival: timing.arrivalUtc.getTime(),
+      };
+      if (!Number.isFinite(item.departure) || !Number.isFinite(item.arrival) || !arrivalStation) {
+        skippedFlights++;
+        continue;
+      }
+      scheduledFlights.push(item);
+      const key = `${depStn}:${item.type}`;
+      if (!flightsByStation.has(key)) flightsByStation.set(key, []);
+      flightsByStation.get(key).push(item);
+    } catch (error) {
+      if (error.name !== "ScheduleValidationError") throw error;
+      skippedFlights++;
+    }
+  }
+  for (const rows of flightsByStation.values()) rows.sort((left, right) => left.departure - right.departure);
+  return { flightsByStation, scheduledFlights, skippedFlights };
+}
 
-function findConnectionMatches(query, flightsByStationDate) {
+function findConnectionsAtArrival(item, flightsByStation) {
   const matches = [];
-  for (const date of queryDates(query)) {
-    const candidates = flightsByStationDate.get(bucketKey(query.depStn, date)) || [];
-    for (const candidate of candidates) {
-      if (matchesConnectionQuery(candidate, query)) matches.push(candidate._id);
+  for (const type of ["dom", "intl"]) {
+    const [minField, maxField] = connectionRules[`${item.type}-${type}`];
+    const min = parseClock(item.arrivalStation[minField]);
+    const max = parseClock(item.arrivalStation[maxField]);
+    const rows = flightsByStation.get(`${item.arrStn}:${type}`) || [];
+    if (min === null || max === null || min > max || !rows.length) continue;
+    const end = item.arrival + max * MINUTE;
+    for (let index = firstDepartureAtOrAfter(rows, item.arrival + min * MINUTE); index < rows.length; index++) {
+      const candidate = rows[index];
+      if (candidate.departure > end) break;
+      if (candidate.arrStn !== item.depStn && String(candidate.flight._id) !== String(item.flight._id)) matches.push(candidate.flight._id);
     }
   }
   return matches;
 }
-
-/* ─────────────────────────────────────────────
-   BUILD
-──────────────────────────────────────────── */
 
 async function insertConnectionsChunk(entries) {
   if (entries.length === 0) return;
@@ -106,62 +139,32 @@ async function setFlightFlag(ids, field) {
 }
 
 async function buildConnectionsForUser(userId) {
-  const user = await User.findById(userId, { hometimeZone: 1 }).lean();
-  const hometimeZone = user?.hometimeZone;
+  const [stations, flights] = await Promise.all([
+    loadStations(userId),
+    Flights.find({ userId }, "depStn arrStn std bt date domIntl userId departureUtc arrivalUtc").lean(),
+  ]);
+  const { scheduledFlights, flightsByStation, skippedFlights } = indexConnectionFlights(flights, stations);
 
-  // Reset connections and flags in parallel
   await Promise.all([
     Connections.deleteMany({ userId }),
-    Flights.updateMany({ userId }, { $set: { beyondODs: false, behindODs: false } })
+    Flights.updateMany({ userId }, { $set: { beyondODs: false, behindODs: false } }),
   ]);
-
-  const [stations, flights] = await Promise.all([
-    Stations.find({ userId }).lean(),
-    Flights.find(
-      { userId },
-      { _id: 1, depStn: 1, arrStn: 1, std: 1, sta: 1, bt: 1, date: 1, domIntl: 1, userId: 1 }
-    ).lean(),
-  ]);
-
-  const stationsMap = {};
-  stations.forEach(s => {
-    stationsMap[s.stationName.trim().toUpperCase()] = s;
-  });
-
-  const flightsByStationDate = new Map();
-  for (const flight of flights) {
-    if (!(flight.date instanceof Date)) continue;
-    const key = bucketKey(flight.depStn, flight.date);
-    if (!flightsByStationDate.has(key)) flightsByStationDate.set(key, []);
-    flightsByStationDate.get(key).push(flight);
-  }
 
   let connectionBuffer = [];
   let connectionCount = 0;
   const beyondFlightIds = [];
   const behindFlightIds = new Map();
 
-  for (let index = 0; index < flights.length; index++) {
+  for (const [index, item] of scheduledFlights.entries()) {
     if (index > 0 && index % YIELD_EVERY_FLIGHTS === 0) await yieldToEventLoop();
 
-    const flight = flights[index];
-    if (typeof flight.arrStn !== 'string' || typeof flight.depStn !== 'string') continue;
-
-    const stationArr = stationsMap[flight.arrStn.trim().toUpperCase()];
-    const stationDep = stationsMap[flight.depStn.trim().toUpperCase()];
-    if (!stationArr || !stationDep) continue;
-
-    const stdHTZ = convertTimeToTZ(flight.std, stationDep.stdtz, stationArr.stdtz);
-    const domQ = buildDomQuery(flight, stationDep, stationArr, stdHTZ, hometimeZone);
-    const intlQ = buildIntlQuery(flight, stationDep, stationArr, stdHTZ, hometimeZone);
-
-    const beyondIds = new Map();
-    for (const id of findConnectionMatches(domQ, flightsByStationDate)) beyondIds.set(id.toString(), id);
-    for (const id of findConnectionMatches(intlQ, flightsByStationDate)) beyondIds.set(id.toString(), id);
-    if (beyondIds.size === 0) continue;
+    const { flight } = item;
+    const beyondIds = findConnectionsAtArrival(item, flightsByStation);
+    if (!beyondIds.length) continue;
 
     beyondFlightIds.push(flight._id);
-    for (const [beyondId, beyondObjectId] of beyondIds) {
+    for (const beyondObjectId of beyondIds) {
+      const beyondId = String(beyondObjectId);
       behindFlightIds.set(beyondId, beyondObjectId);
       connectionBuffer.push({
         flightID: flight._id.toString(),
@@ -188,7 +191,7 @@ async function buildConnectionsForUser(userId) {
     `${beyondFlightIds.length} beyond flights | ${flights.length} flights`
   );
 
-  return { flightCount: flights.length, connectionCount };
+  return { flightCount: flights.length, connectionCount, skippedFlights };
 }
 
 /* ─────────────────────────────────────────────
@@ -222,6 +225,7 @@ async function acquireJob(userId) {
           error: null,
           flightCount: 0,
           connectionCount: 0,
+          skippedFlights: 0,
         },
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
@@ -285,7 +289,8 @@ const describeJob = (job) => {
   }
   return {
     status: 'completed',
-    message: `Successfully processed ${job.flightCount} flights and created connections.`,
+    message: `Processed ${job.flightCount} flights and created ${job.connectionCount} connections.` +
+      (job.skippedFlights ? ` Skipped ${job.skippedFlights} flights with incomplete station or timing data.` : ""),
   };
 };
 
@@ -340,130 +345,9 @@ const closeFlightQueue = async () => {
   await Promise.allSettled([...localRuns.values()]);
 };
 
-/* ─────────────────────────────────────────────
-   QUERY BUILDERS (With Midnight Crossover Logic)
-──────────────────────────────────────────── */
-
-function buildDomQuery(flight, stationDep, stationArr, stdHTZ, hometimeZone) {
-  const ddMinStdLT = addTimeStrings(flight.sta, stationArr.ddMinCT);
-  const ddMaxStdLT = addTimeStrings(flight.sta, stationArr.ddMaxCT);
-  const domConnectingTimeMin = addTimeStrings(stdHTZ, flight.bt, stationArr.ddMinCT);
-  const domConnectingTimeMax = addTimeStrings(stdHTZ, flight.bt, stationArr.ddMaxCT);
-
-  const sameDayDom = compareTimes(domConnectingTimeMax, '23:59') <= 0;
-  const nextDayDom = compareTimes(domConnectingTimeMin, '23:59') > 0;
-  const partialDayDom = !sameDayDom && !nextDayDom;
-
-  const q = {
-    depStn: flight.arrStn,
-    arrStn: { $ne: flight.depStn },
-    domIntl: { $regex: /dom/i },
-    userId: flight.userId
-  };
-
-  if (sameDayDom) {
-    q.std = { $gte: ddMinStdLT, $lte: ddMaxStdLT };
-    q.date = new Date(flight.date);
-  } else if (nextDayDom) {
-    q.std = { $gte: ddMinStdLT, $lte: ddMaxStdLT };
-    q.date = new Date(addDays(flight.date, 1));
-  } else if (partialDayDom) {
-    const ddminPlusB = addTimeStrings(ddMinStdLT, calculateTimeDifference(domConnectingTimeMin, '23:59'));
-    const ddmaxMinusB = calculateTimeDifference('23:59', ddMaxStdLT);
-    q.$or = [
-      { std: { $gte: ddMinStdLT, $lte: ddmaxMinusB }, date: new Date(flight.date) },
-      { std: { $gte: ddminPlusB, $lte: ddMaxStdLT }, date: new Date(addDays(flight.date, 1)) }
-    ];
-  }
-  return q;
-}
-
-function buildIntlQuery(flight, stationDep, stationArr, stdHTZ, hometimeZone) {
-  const inInMinStdLT = addTimeStrings(flight.sta, stationArr.inInMinDT);
-  const inInMaxStdLT = addTimeStrings(flight.sta, stationArr.inInMaxDT);
-  const intConnectingTimeMin = addTimeStrings(stdHTZ, flight.bt, stationArr.inInMinDT);
-  const intConnectingTimeMax = addTimeStrings(stdHTZ, flight.bt, stationArr.inInMaxDT);
-
-  const sameDayInt = compareTimes(intConnectingTimeMax, '23:59') <= 0;
-  const nextDayInt = compareTimes(intConnectingTimeMin, '23:59') > 0;
-  const partialDayInt = !sameDayInt && !nextDayInt;
-
-  const q = {
-    depStn: flight.arrStn,
-    arrStn: { $ne: flight.depStn },
-    domIntl: { $regex: /intl/i },
-    userId: flight.userId
-  };
-
-  if (sameDayInt) {
-    q.std = { $gte: inInMinStdLT, $lte: inInMaxStdLT };
-    q.date = new Date(flight.date);
-  } else if (nextDayInt) {
-    q.std = { $gte: inInMinStdLT, $lte: inInMaxStdLT };
-    q.date = new Date(addDays(flight.date, 1));
-  } else if (partialDayInt) {
-    const ininminPlusB = addTimeStrings(inInMinStdLT, calculateTimeDifference(intConnectingTimeMin, '23:59'));
-    const ininmaxMinusB = calculateTimeDifference('23:59', inInMaxStdLT);
-    q.$or = [
-      { std: { $gte: inInMinStdLT, $lte: ininmaxMinusB }, date: new Date(flight.date) },
-      { std: { $gte: ininminPlusB, $lte: inInMaxStdLT }, date: new Date(addDays(flight.date, 1)) }
-    ];
-  }
-  return q;
-}
-
-/* ─────────────────────────────────────────────
-   TIME HELPERS
-──────────────────────────────────────────── */
-
-function calculateTimeDifference(time1, time2) {
-  const [h1, m1] = time1.split(':').map(Number);
-  const [h2, m2] = time2.split(':').map(Number);
-  let diff = (h2 * 60 + m2) - (h1 * 60 + m1);
-  if (diff < 0) diff += 24 * 60;
-  return `${String(Math.floor(diff / 60)).padStart(2, '0')}:${String(diff % 60).padStart(2, '0')}`;
-}
-
-function convertTimeToTZ(originalTime, originalUTCOffset, targetUTCOffset) {
-  const [oh, om] = originalTime.split(':').map(Number);
-  const sign = s => s.startsWith('UTC-') ? -1 : 1;
-  const parseOffset = s => {
-    const parts = s.replace('UTC', '').split(':');
-    return [Number(parts[0]), Number(parts[1] || 0)];
-  };
-
-  const [oH, oM] = parseOffset(originalUTCOffset);
-  const [tH, tM] = parseOffset(targetUTCOffset);
-
-  let h = oh - (oH * sign(originalUTCOffset)) + (tH * sign(targetUTCOffset));
-  let m = om - (oM * sign(originalUTCOffset)) + (tM * sign(targetUTCOffset));
-
-  if (m >= 60) { h++; m -= 60; }
-  if (m < 0) { h--; m += 60; }
-  h = (h + 24) % 24;
-
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-}
-
-function compareTimes(t1, t2) {
-  const toMs = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
-  return toMs(t1) - toMs(t2);
-}
-
-function addTimeStrings(t1, t2, t3 = '00:00') {
-  const toMin = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
-  const total = toMin(t1) + toMin(t2) + toMin(t3);
-  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
-}
-
-function addDays(date, days) {
-  const d = new Date(date);
-  d.setDate(d.getDate() + days);
-  return d;
-}
-
 module.exports = createConnections;
 module.exports.getConnectionStatus = getConnectionStatus;
 module.exports.buildConnectionsForUser = buildConnectionsForUser;
-module.exports.matchesConnectionQuery = matchesConnectionQuery;
+module.exports.indexConnectionFlights = indexConnectionFlights;
+module.exports.findConnectionsAtArrival = findConnectionsAtArrival;
 module.exports.closeFlightQueue = closeFlightQueue;

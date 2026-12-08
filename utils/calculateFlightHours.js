@@ -11,9 +11,11 @@ function timeStrToMinutes(timeStr) {
     return parseFloat(timeStr) * 60 || 0;
 }
 
-async function calculateBH_FH(depStn, arrStn, bt, userId) {
-    const depStation = await Station.findOne({ stationName: depStn, userId });
-    const arrStation = await Station.findOne({ stationName: arrStn, userId });
+async function calculateBH_FH(depStn, arrStn, bt, userId, session) {
+    const depQuery = Station.findOne({ stationName: depStn, userId });
+    const arrQuery = Station.findOne({ stationName: arrStn, userId });
+    const depStation = await (session ? depQuery.session(session) : depQuery);
+    const arrStation = await (session ? arrQuery.session(session) : arrQuery);
 
     const btMins = timeStrToMinutes(bt);
     const taxiOut = timeStrToMinutes(depStation?.avgTaxiOutTime || "00:00");

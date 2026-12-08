@@ -16,6 +16,7 @@ const connectionJobSchema = new mongoose.Schema(
     finishedAt: { type: Date, default: null },
     flightCount: { type: Number, default: 0 },
     connectionCount: { type: Number, default: 0 },
+    skippedFlights: { type: Number, default: 0 },
     error: { type: String, default: null },
   },
   { timestamps: true }

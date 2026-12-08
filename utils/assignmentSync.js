@@ -5,6 +5,7 @@ const GroundDay = require("../model/groundDay");
 const Station = require("../model/stationSchema");
 const User = require("../model/userSchema");
 const moment = require("moment");
+const { calculateOccurrence, dateKey, formatMinutes, instantAtStation, parseBlock, parseUtcOffset, stationLocalInstant, stationZone } = require("./scheduleTimes");
 const { minMaxTime } = require("./dateRangeIndex");
 const { findByFlightNumbers } = require("./flightNumberMatch");
 
@@ -56,85 +57,32 @@ const parseTimeToMinutes = (value) => {
   return parsed.hours() * 60 + parsed.minutes();
 };
 
-const parseUtcOffsetToMinutes = (value) => {
-  if (typeof value !== "string") return null;
-  const match = value.trim().match(/^UTC\s*([+-])\s*(\d{1,2})(?::([0-5]\d))?$/i);
-  if (!match) return null;
-
-  const hours = Number(match[2]);
-  const minutes = Number(match[3] || 0);
-  if (!Number.isInteger(hours) || hours > 14 || (hours === 14 && minutes !== 0)) return null;
-
-  const total = (hours * 60) + minutes;
-  return match[1] === "-" ? -total : total;
-};
-
-const parseBusinessDateKey = (value) => {
-  if (!value) return null;
-  if (value instanceof Date) {
-    if (Number.isNaN(value.getTime())) return null;
-    return moment.utc(value).format("YYYY-MM-DD");
-  }
-
-  const text = String(value).trim();
-  if (!text) return null;
-  const isoDatePrefix = text.match(/^(\d{4}-\d{2}-\d{2})/);
-  if (isoDatePrefix && moment.utc(isoDatePrefix[1], "YYYY-MM-DD", true).isValid()) {
-    return isoDatePrefix[1];
-  }
-
-  const parsed = moment.utc(text, [
-    "YYYY-MM-DD",
-    "DD-MM-YYYY",
-    "D-MM-YYYY",
-    "DD/MM/YYYY",
-    "D/MM/YYYY",
-    "DD-MMM-YYYY",
-    "D-MMM-YYYY",
-  ], true);
-  return parsed.isValid() ? parsed.format("YYYY-MM-DD") : null;
-};
+const parseUtcOffsetToMinutes = parseUtcOffset;
+const parseBusinessDateKey = dateKey;
 
 const addDaysToDateKey = (dateKey, days) => (
   moment.utc(dateKey, "YYYY-MM-DD", true).add(days, "days").format("YYYY-MM-DD")
 );
 
-const getEffectiveStationOffsetForDate = (station, localDateKey) => {
-  if (!station || !localDateKey) return null;
-
-  let offsetText = station.stdtz;
-  const hasStart = Boolean(String(station.nextDSTStart || "").trim());
-  const hasEnd = Boolean(String(station.nextDSTEnd || "").trim());
-
-  if (hasStart !== hasEnd) return null;
-  if (hasStart && hasEnd) {
-    const startKey = parseBusinessDateKey(station.nextDSTStart);
-    const endKey = parseBusinessDateKey(station.nextDSTEnd);
-    if (!startKey || !endKey) return null;
-
-    const isInDst = startKey <= endKey
-      ? localDateKey >= startKey && localDateKey <= endKey
-      : localDateKey >= startKey || localDateKey <= endKey;
-    if (isInDst) offsetText = station.dsttz || station.stdtz;
-  }
-
-  return parseUtcOffsetToMinutes(offsetText);
-};
+const getEffectiveStationOffsetForDate = (station, localDateKey) =>
+  buildStationLocalInstant({ localDateKey, localTime: "12:00", station })?.effectiveOffsetMinutes ?? null;
 
 const buildStationLocalInstant = ({ localDateKey, localTime, station }) => {
   const timeMinutes = parseTimeToMinutes(localTime);
-  const offsetMinutes = getEffectiveStationOffsetForDate(station, localDateKey);
-  if (timeMinutes === null || offsetMinutes === null) return null;
-
-  const localMidnightMs = moment.utc(localDateKey, "YYYY-MM-DD", true).valueOf();
-  if (!Number.isFinite(localMidnightMs)) return null;
-
-  return {
-    instantUtcMs: localMidnightMs + (timeMinutes - offsetMinutes) * 60 * 1000,
-    localDateKey,
-    localTimeMinutes: timeMinutes,
-    effectiveOffsetMinutes: offsetMinutes,
-  };
+  if (timeMinutes === null || !localDateKey) return null;
+  try {
+    const instant = stationLocalInstant(localDateKey, formatMinutes(timeMinutes), stationZone(station));
+    if (!instant?.isValid()) return null;
+    return {
+      instantUtcMs: instant.valueOf(),
+      localDateKey,
+      localTimeMinutes: timeMinutes,
+      effectiveOffsetMinutes: instant.utcOffset(),
+    };
+  } catch (error) {
+    if (error.name !== "ScheduleValidationError") throw error;
+    return null;
+  }
 };
 
 const buildFlightInterval = ({
@@ -155,19 +103,48 @@ const buildFlightInterval = ({
   });
   if (!departure) return null;
 
-  let arrivalDateKey = sourceDateKey;
+  let arrivalDateKey = dateKey(flightRecord.arrivalDate);
   let arrival = null;
-  for (let dayOffset = 0; dayOffset <= 2; dayOffset += 1) {
-    arrivalDateKey = addDaysToDateKey(sourceDateKey, dayOffset);
-    arrival = buildStationLocalInstant({
-      localDateKey: arrivalDateKey,
-      localTime: flightRecord.sta,
-      station: arrivalStation,
-    });
-    if (!arrival) return null;
-    if (arrival.instantUtcMs > departure.instantUtcMs) break;
+  if (flightRecord.departureUtc && flightRecord.arrivalUtc && arrivalDateKey) {
+    try {
+      const arrivalMs = new Date(flightRecord.arrivalUtc).getTime();
+      arrival = {
+        instantUtcMs: arrivalMs,
+        effectiveOffsetMinutes: instantAtStation(arrivalMs, stationZone(arrivalStation)).utcOffset(),
+      };
+    } catch (error) {
+      if (error.name !== "ScheduleValidationError") throw error;
+      return null;
+    }
+  } else if (parseBlock(flightRecord.bt) !== null) {
+    try {
+      const arrivalZone = stationZone(arrivalStation);
+      const calculated = calculateOccurrence({ ...flightRecord, date: sourceDateKey },
+        stationZone(departureStation), arrivalZone);
+      if (calculated.sta === flightRecord.sta) {
+        arrivalDateKey = calculated.arrivalDate;
+        arrival = {
+          instantUtcMs: calculated.arrivalUtc.getTime(),
+          effectiveOffsetMinutes: instantAtStation(calculated.arrivalUtc.getTime(), arrivalZone).utcOffset(),
+        };
+      }
+    } catch (error) {
+      if (error.name !== "ScheduleValidationError") throw error;
+    }
   }
-  if (!arrival || arrival.instantUtcMs <= departure.instantUtcMs) return null;
+  // Legacy or actual rows can carry observed STA without a block-time match.
+  if (!arrival) {
+    for (let dayOffset = 0; dayOffset <= 2; dayOffset += 1) {
+      arrivalDateKey = addDaysToDateKey(sourceDateKey, dayOffset);
+      arrival = buildStationLocalInstant({
+        localDateKey: arrivalDateKey,
+        localTime: flightRecord.sta,
+        station: arrivalStation,
+      });
+      if (!arrival || arrival.instantUtcMs > departure.instantUtcMs) break;
+    }
+  }
+  if (!arrival || !Number.isFinite(arrival.instantUtcMs) || arrival.instantUtcMs <= departure.instantUtcMs) return null;
 
   const homeOffsetMs = homeOffsetMinutes * 60 * 1000;
   const stdHomeDateTime = moment.utc(departure.instantUtcMs + homeOffsetMs);
@@ -368,7 +345,7 @@ const buildValidationContext = async ({ userId, rows, includeGroundDays = true }
         .lean()
       : Promise.resolve([]),
     Station.find({ userId })
-      .select("stationName stdtz dsttz nextDSTStart nextDSTEnd")
+      .select("stationName ianaTimeZone stdtz dsttz nextDSTStart nextDSTEnd")
       .lean(),
     User.findById(userId)
       .select("hometimeZone")

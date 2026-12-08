@@ -8,6 +8,7 @@ const RevenueConfig = require("../model/revenueConfigSchema");
 const CostConfig = require("../model/costConfigSchema");
 const Sector = require("../model/sectorSchema");
 const Station = require("../model/stationSchema");
+const { flightTrafficMetrics } = require("../utils/trafficMetrics");
 const {
     normalizeCurrencyCode: sharedNormalizeCurrencyCode,
     normalizeDateKey: sharedNormalizeDateKey,
@@ -225,6 +226,15 @@ function calculateSameDayLayoverMinutes(firstSta, secondStd) {
     return layover >= 0 ? layover : null;
 }
 
+function elapsedLayoverMinutes(first, second) {
+    if (first?.arrivalUtc && second?.departureUtc) {
+        const elapsed = (new Date(second.departureUtc) - new Date(first.arrivalUtc)) / 60_000;
+        return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : null;
+    }
+    if (normalizeDateKey(first?.date) !== normalizeDateKey(second?.date)) return null;
+    return calculateSameDayLayoverMinutes(first?.sta, second?.std);
+}
+
 function getSnapshotBlockTime(snapshot) {
     const explicitBt = String(snapshot?.bt || "").trim();
     if (explicitBt) return explicitBt;
@@ -237,7 +247,8 @@ function calculateTimeInclLayover(firstSnapshot, secondSnapshot = null) {
     }
 
     const firstLeg = timeToMinutes(getSnapshotBlockTime(firstSnapshot)) || 0;
-    const layover = calculateLayoverMinutes(firstSnapshot.sta, secondSnapshot.std);
+    const layover = elapsedLayoverMinutes(firstSnapshot, secondSnapshot)
+        ?? calculateLayoverMinutes(firstSnapshot.sta, secondSnapshot.std);
     const secondLeg = timeToMinutes(getSnapshotBlockTime(secondSnapshot)) || 0;
     return formatDuration(firstLeg + layover + secondLeg);
 }
@@ -405,9 +416,7 @@ function isValidStationConnection(firstSnapshot, secondSnapshot, stationRuleMap)
     if (firstSnapshot.flightId === secondSnapshot.flightId) return false;
     if (normalizeStation(firstSnapshot.arrStn) !== normalizeStation(secondSnapshot.depStn)) return false;
     if (normalizeStation(firstSnapshot.depStn) === normalizeStation(secondSnapshot.arrStn)) return false;
-    if (normalizeDateKey(firstSnapshot.date) !== normalizeDateKey(secondSnapshot.date)) return false;
-
-    const layoverMinutes = calculateSameDayLayoverMinutes(firstSnapshot.sta, secondSnapshot.std);
+    const layoverMinutes = elapsedLayoverMinutes(firstSnapshot, secondSnapshot);
     if (layoverMinutes === null) return false;
 
     const rule = stationRuleMap.get(normalizeStation(firstSnapshot.arrStn))?.[getConnectionRuleKey(firstSnapshot, secondSnapshot)];
@@ -541,9 +550,7 @@ function buildFlightSnapshot(flight, sectorMap, userId = "") {
     const sourceSeats = parseNumber(flight.seats, sectorInfo.paxCapacity || 0);
     const sourceCargoCapT = roundToTwo(parseNumber(flight.CargoCapT, sectorInfo.cargoCapT || 0));
     const sourcePaxLF = roundToTwo(parseNumber(flight.paxLF, 0));
-    const sourcePaxTotal = roundToWhole(
-        parseNumber(flight.pax, sourceSeats * (sourcePaxLF / 100))
-    );
+    const sourcePaxTotal = flightTrafficMetrics({ ...flight, seats: sourceSeats, paxLF: sourcePaxLF }).pax;
     const sourceCargoTotal = roundToTwo(parseNumber(flight.CargoT));
 
     return {
@@ -559,6 +566,8 @@ function buildFlightSnapshot(flight, sectorMap, userId = "") {
         odDI: normalizeDomIntl(flight.domIntl),
         legDI: normalizeDomIntl(flight.domIntl),
         date: flight.date,
+        departureUtc: flight.departureUtc,
+        arrivalUtc: flight.arrivalUtc,
         day: flight.day,
         flightNumber: String(flight.flight || "").trim(),
         sourceSerialNo: parseNumber(flight.sourceSerialNo, 0),
@@ -1624,7 +1633,6 @@ async function buildPooDataset({ userId, poo, date, includeAllPoos = false }) {
         const extraFlights = await Flight.find({
             userId: normalizedUserId,
             _id: { $in: missingFlightIds },
-            date: { $gte: dayStart, $lte: dayEnd },
         }).lean();
         extraFlights.forEach((flight) => {
             flightsById.set(String(flight._id), flight);
@@ -1653,6 +1661,7 @@ async function buildPooDataset({ userId, poo, date, includeAllPoos = false }) {
     for (const flight of flightsById.values()) {
         const snapshot = buildFlightSnapshot(flight, sectorMap, normalizedUserId);
         snapshots.set(snapshot.flightId, snapshot);
+        if (new Date(snapshot.date) < dayStart || new Date(snapshot.date) > dayEnd) continue;
         const { rows: legRows, forceReset } = buildLegRows({
             snapshot,
             existingRowsByKey,
@@ -1731,6 +1740,7 @@ async function buildPooDataset({ userId, poo, date, includeAllPoos = false }) {
     const dedupedRows = [];
     const seenRowKeys = new Set();
     rows.forEach((row) => {
+        if (new Date(row.date) < dayStart || new Date(row.date) > dayEnd) return;
         if (seenRowKeys.has(row.rowKey)) return;
         seenRowKeys.add(row.rowKey);
         dedupedRows.push(row);

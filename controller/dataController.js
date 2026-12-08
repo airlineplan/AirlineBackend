@@ -32,6 +32,10 @@ const { scopedUserQuery } = require("./accessScope");
 const { createDateRangeIndex, minMaxTime } = require("../utils/dateRangeIndex");
 const { syncPooForUserDates } = require("./pooController");
 
+const { loadStations, prepareSchedule, runPlannedWrites, TIMING_INPUTS } = require("../services/plannedSchedule");
+const { dateKey, ScheduleValidationError, scheduleTimingFields } = require("../utils/scheduleTimes");
+const { flightTrafficMetrics } = require("../utils/trafficMetrics");
+
 const createConnections = require('../helper/createConnections');
 
 
@@ -81,220 +85,95 @@ const {
   isValidDepStn
 } = require('./controllerUtils');
 
-const { deleteRotation } = require('./rotationController');
+const { deleteRotation, prepareRotationLeg } = require('./rotationController');
+function getScheduleError(error, res) {
+  if (error.code === 11000 && error.keyPattern?.scheduleKey) {
+    return res.status(409).json({ message: "A network schedule with these operating details already exists." });
+  }
+  if (error instanceof ScheduleValidationError || error.name === "ValidationError" || error.name === "CastError") {
+    return res.status(400).json({ message: error.message, field: error.field });
+  }
+  return null;
+}
+
+async function previewSchedule(req, res) {
+  try {
+    if (req.body.rotationNumber != null) {
+      const row = await prepareRotationLeg(req.body, req.user.id);
+      return res.json({ ...scheduleTimingFields(row), operatingDate: row.operatingDate, varies: row.varies });
+    }
+    const plan = prepareSchedule(req.body, await loadStations(req.user.id), {}, { timingOnly: true });
+    const first = scheduleTimingFields(plan.first);
+    const varies = plan.occurrences.some((row) => row.sta !== first.sta || row.arrivalDayOffset !== first.arrivalDayOffset);
+    return res.json({ ...first, operatingDate: dateKey(plan.first.date), varies });
+  } catch (error) {
+    return getScheduleError(error, res) || res.status(500).json({ message: "Could not calculate the schedule." });
+  }
+}
+
+async function persistNetworkSchedule(req, rotation = false) {
+  const body = req.body;
+  const userId = req.user.id;
+  const link = rotation ? {
+    rotationNumber: body.rotationNumber,
+    addedByRotation: `${body.rotationNumber}-${body.depNumber}`,
+  } : {};
+  return runPlannedWrites(async (session) => {
+    const data = new Data({
+      ...Object.fromEntries([
+        "depStn", "arrStn", "std", "bt", "sta", "arrivalDayOffset", "variant", "dow",
+        "userTag1", "userTag2", "remarks1", "remarks2", "sourceSerialNo",
+        "beyond1", "beyond2", "behind1", "behind2", "timeZone",
+      ].map((key) => [key, body[key]])),
+      flight: body.flight || body.flightNumber,
+      effFromDt: dateKey(body.effFromDt || body.effFromDate),
+      effToDt: dateKey(body.effToDt || body.effToDate),
+      domINTL: String(body.domINTL || body.domIntl || "").toLowerCase(),
+      userId, ...link,
+    });
+    await data.save({ session });
+    const sector = new Sector({
+      ...Object.fromEntries([
+        "variant", "std", "bt", "sta", "arrivalDayOffset", "dow", "flight", "sourceSerialNo",
+        "userTag1", "userTag2", "remarks1", "remarks2", "beyond1", "beyond2", "behind1", "behind2", "domINTL",
+      ].map((key) => [key, data[key]])),
+      sector1: data.depStn, sector2: data.arrStn, fromDt: data.effFromDt, toDt: data.effToDt,
+      userId, networkId: String(data._id), ...link,
+    });
+    await sector.save({ session });
+    return data;
+  });
+}
+
+async function syncNewNetwork(data, context) {
+  const flights = await Flights.find({ userId: data.userId, networkId: String(data._id) }).select("date").lean();
+  await syncPooAfterSourceChange(data.userId, flights.map((row) => row.date), context);
+}
+
 const AddData = async (req, res) => {
   try {
-    let {
-      flightNumber, // Optional property
-      flight, // Optional property
-      depStn,
-      std,
-      bt,
-      sta,
-      arrStn,
-      variant,
-      effFromDt,
-      effToDt,
-      effFromDate,
-      effToDate,
-      dow,
-      userTag1,
-      userTag2,
-      remarks1,
-      remarks2,
-      sourceSerialNo,
-      beyond1,
-      beyond2,
-      behind1,
-      behind2,
-      timeZone,
-      domINTL = ''
-    } = req.body;
-    const userId = req.user.id;
-    domINTL = domINTL.toLowerCase();
-    flight = flight || flightNumber;
-    effFromDt = effFromDt || effFromDate;
-    effToDt = effToDate || effToDt
-
-    if (timeZone) {
-      effFromDt = timeZoneCorrectedDates(effFromDt, timeZone);
-      effToDt = timeZoneCorrectedDates(effToDt, timeZone)
-    }
-
-    const newData = new Data({
-      flight,
-      depStn,
-      std,
-      bt,
-      sta,
-      arrStn,
-      variant,
-      effFromDt,
-      effToDt,
-      dow,
-      userTag1,
-      userTag2,
-      remarks1,
-      remarks2,
-      sourceSerialNo,
-      beyond1,
-      beyond2,
-      behind1,
-      behind2,
-      userId,
-      timeZone,
-      domINTL: domINTL.toLowerCase()
-    });
-
-    newData.userId = userId;
-    const data = await newData.save();
-
-    const newSector = new Sector({
-      sector1: data.depStn,
-      sector2: data.arrStn,
-      variant: data.variant,
-      bt: data.bt,
-      sta: data.sta,
-      dow: data.dow,
-      flight: data.flight,
-      sourceSerialNo: data.sourceSerialNo,
-      std: data.std,
-      domINTL: data.domINTL.toLowerCase(),
-      userTag1: data.userTag1,
-      userTag2: data.userTag2,
-      remarks1: data.remarks1,
-      remarks2: data.remarks2,
-      beyond1: data.beyond1,
-      beyond2: data.beyond2,
-      behind1: data.behind1,
-      behind2: data.behind2,
-      fromDt: data.effFromDt,
-      toDt: data.effToDt,
-      userId: req.user.id,
-      networkId: data._id,
-    });
-
-    await newSector.save();
-
-    // await createConnections(req.user.id);
-    const generatedFlights = await Flights.find({ userId, networkId: String(data._id) }).select("date").lean();
-    await syncPooAfterSourceChange(userId, generatedFlights.map((flight) => flight.date), "network create");
-
-    res.status(201).json({ message: "Data created successfully" });
+    const data = await persistNetworkSchedule(req);
+    await syncNewNetwork(data, "network create");
+    res.status(201).json({ message: "Data created successfully", data: await Data.findById(data._id).lean() });
   } catch (error) {
+    if (getScheduleError(error, res)) return;
     console.error("Error while saving data:", error);
     res.status(500).json({ error: "An error occurred while creating data" });
   }
 };
-const AddDataFromRotations = async (req, res, rotationDetailsId) => {
+
+const AddDataFromRotations = async (req) => {
   try {
-    let {
-      flightNumber, // Optional property
-      flight, // Optional property
-      depStn,
-      std,
-      bt,
-      sta,
-      arrStn,
-      variant,
-      effFromDt,
-      effToDt,
-      effFromDate,
-      effToDate,
-      dow,
-      userTag1,
-      userTag2,
-      remarks1,
-      remarks2,
-      rotationNumber,
-      timeZone,
-      domINTL = '',
-      domIntl,
-      depNumber,
-      sourceSerialNo,
-      beyond1,
-      beyond2,
-      behind1,
-      behind2
-    } = req.body;
-    const userId = req.user.id;
-    domINTL = domINTL.toLowerCase();
-    domINTL = domINTL || domIntl;
-    flight = flight || flightNumber;
-    effFromDt = effFromDt || effFromDate;
-    effToDt = effToDate || effToDt
-
-    if (timeZone) {
-      effFromDt = timeZoneCorrectedDates(effFromDt, timeZone);
-      effToDt = timeZoneCorrectedDates(effToDt, timeZone)
-    }
-
-    const newData = new Data({
-      flight,
-      depStn,
-      std,
-      bt,
-      sta,
-      arrStn,
-      variant,
-      effFromDt,
-      effToDt,
-      dow,
-      userTag1,
-      userTag2,
-      remarks1,
-      remarks2,
-      sourceSerialNo,
-      beyond1,
-      beyond2,
-      behind1,
-      behind2,
-      userId,
-      timeZone,
-      rotationNumber,
-      addedByRotation: '' + rotationNumber + '-' + depNumber,
-      domINTL: domINTL.toLowerCase()
-    });
-
-    newData.userId = userId;
-    const data = await newData.save();
-
-    const newSector = new Sector({
-      sector1: data.depStn,
-      sector2: data.arrStn,
-      variant: data.variant,
-      bt: data.bt,
-      sta: data.sta,
-      dow: data.dow,
-      flight: data.flight,
-      sourceSerialNo: data.sourceSerialNo,
-      std: data.std,
-      domINTL: data.domINTL.toLowerCase(),
-      userTag1: data.userTag1,
-      userTag2: data.userTag2,
-      remarks1: data.remarks1,
-      remarks2: data.remarks2,
-      beyond1: data.beyond1,
-      beyond2: data.beyond2,
-      behind1: data.behind1,
-      behind2: data.behind2,
-      fromDt: data.effFromDt,
-      toDt: data.effToDt,
-      userId: req.user.id,
-      networkId: data._id,
-      rotationNumber,
-      addedByRotation: '' + rotationNumber + '-' + depNumber,
-    });
-
-    await newSector.save();
-    const generatedFlights = await Flights.find({ userId, networkId: String(data._id) }).select("date").lean();
-    await syncPooAfterSourceChange(userId, generatedFlights.map((flight) => flight.date), "rotation network create");
-    return { success: true };
+    const data = await persistNetworkSchedule(req, true);
+    await syncNewNetwork(data, "rotation network create");
+    return { success: true, data };
   } catch (error) {
-    console.error("Error while saving data:", error);
+    if (error instanceof ScheduleValidationError) return { success: false, validationMessage: error.message };
+    console.error("Error while saving rotation data:", error);
     return { success: false };
   }
 };
+
 const getData = async (req, res) => {
   try {
     const data = await Data.find(scopedUserQuery(req));
@@ -502,7 +381,9 @@ const downloadExpenses = async (req, res) => {
     let count = 1;
     const existingExportKeys = new Set(worksheet.columns.map(column => column.key));
     worksheet.columns = [...worksheet.columns.map(column => ({ header: column.header, key: column.key })),
-      { header: "Category", key: "category" }, ...COST_PERSIST_FIELDS.filter(field => !existingExportKeys.has(field) && field !== "mrDebug" && field !== "snList")
+      { header: "Category", key: "category" },
+      { header: "Arrival local date", key: "arrivalDate" },
+      { header: "Arrival day offset", key: "arrivalDayOffset" }, ...COST_PERSIST_FIELDS.filter(field => !existingExportKeys.has(field) && field !== "mrDebug" && field !== "snList")
         .map(field => ({ header: field.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([^0-9])([123])(?= |$)/g, "$1 $2").replace(/^./, letter => letter.toUpperCase()), key: field }))];
     const products = await Flights.find({ userId, ...categoryFilter(req.query.category) }).lean();
     const mrContext = await buildMaintenanceReserveContext(userId, products);
@@ -518,13 +399,9 @@ const downloadExpenses = async (req, res) => {
         importWarnings: (excelProduct.importWarnings || []).join("; "),
         bh: excelProduct.bh ? parseFloat(excelProduct.bh) : 0,
         fh: excelProduct.fh ? parseFloat(excelProduct.fh) : 0,
-        seats: parseFloat(excelProduct.seats) || 0,
+        ...flightTrafficMetrics(excelProduct),
         CargoCapT: parseFloat(excelProduct.CargoCapT) || 0,
-        dist: excelProduct.dist == null ? null : Number(excelProduct.dist),
-        pax: parseInt(excelProduct.pax, 10) || 0,
         CargoT: parseFloat(excelProduct.CargoT) || 0,
-        ask: excelProduct.ask == null ? null : Number(excelProduct.ask),
-        rsk: excelProduct.rsk == null ? null : Number(excelProduct.rsk),
         cargoAtk: excelProduct.cargoAtk == null ? null : Number(excelProduct.cargoAtk),
         cargoRtk: excelProduct.cargoRtk == null ? null : Number(excelProduct.cargoRtk),
       };
@@ -628,14 +505,20 @@ const updateData = async (req, res) => {
     }
 
     // Convert comma separated IDs to array
-    const idArray = id.split(",").map((item) => item.trim());
+    const idArray = [...new Set(id.split(",").map((item) => item.trim()))];
 
     const updatedFlights = [];
     const datesToSync = [];
 
+    const allowedFields = new Set([
+      ...TIMING_INPUTS, "flight", "variant", "sta", "arrivalDayOffset", "effFromDate", "effToDate",
+      "domINTL", "userTag1", "userTag2", "remarks1", "remarks2", "sourceSerialNo",
+      "beyond1", "beyond2", "behind1", "behind2",
+    ]);
     const updatePayloadFromBody = {};
     Object.entries(req.body).forEach(([key, value]) => {
       if (
+        allowedFields.has(key) &&
         value !== undefined &&
         value !== null &&
         value !== "" &&
@@ -668,18 +551,31 @@ const updateData = async (req, res) => {
     if (updatePayload.domINTL) {
       updatePayload.domINTL = updatePayload.domINTL.toLowerCase();
     }
-    // Remove timezone from DB update (if not required in schema)
-    delete updatePayload.timeZone;
-    delete updatePayload.timezone;
+    for (const [field, alias] of [["effFromDt", "effFromDate"], ["effToDt", "effToDate"]]) {
+      if (Object.hasOwn(updatePayload, field) || Object.hasOwn(updatePayload, alias)) {
+        updatePayload[field] = dateKey(updatePayload[field] ?? updatePayload[alias]);
+        if (!updatePayload[field]) throw new ScheduleValidationError("Enter a valid effective date.", field);
+      }
+      delete updatePayload[alias];
+    }
     const hasUpdatePayload = Object.keys(updatePayload).length > 0;
+    const plans = new Map();
 
-    // Reject the whole batch before changing anything, so a missing ID can no longer
-    // leave earlier rows updated and later rows untouched.
     if (hasUpdatePayload) {
-      const uniqueIds = [...new Set(idArray)];
-      const existingCount = await Data.countDocuments(scopedUserQuery(req, { _id: { $in: uniqueIds } }));
-      if (existingCount !== uniqueIds.length) {
-        return res.status(404).json({ message: "Data not found" });
+      const existingRows = await Data.find(scopedUserQuery(req, { _id: { $in: idArray } })).lean();
+      if (existingRows.length !== idArray.length) return res.status(404).json({ message: "Data not found" });
+      const stationsByUser = new Map();
+      for (const row of existingRows) {
+        const planningFields = [...TIMING_INPUTS, "sta", "arrivalDayOffset", "flight", "variant"];
+        const changed = planningFields.some((field) => {
+          if (!Object.hasOwn(updatePayload, field)) return false;
+          const oldValue = field.startsWith("eff") ? dateKey(row[field]) : row[field];
+          return String(oldValue ?? "") !== String(updatePayload[field]);
+        });
+        if (!changed) continue;
+        if (!stationsByUser.has(row.userId)) stationsByUser.set(row.userId, await loadStations(row.userId));
+        const plan = prepareSchedule({ ...row, ...updatePayload }, stationsByUser.get(row.userId), updatePayload);
+        plans.set(String(row._id), { plan, row, planningFields });
       }
     }
 
@@ -725,8 +621,13 @@ const updateData = async (req, res) => {
       // -------------------------------
       // 3️⃣ Atomic Safe Update
       // -------------------------------
+      const preflight = plans.get(dataId);
+      const query = scopedUserQuery(req, { _id: dataId });
+      if (preflight) {
+        for (const field of preflight.planningFields) query[field] = preflight.row[field] ?? null;
+      }
       const updatedData = await Data.findOneAndUpdate(
-        scopedUserQuery(req, { _id: dataId }),
+        query,
         { $set: updatePayload },
         {
           new: true,
@@ -734,10 +635,12 @@ const updateData = async (req, res) => {
           skipAssignmentResync: shouldControllerRevalidateAssignments,
           deferAssignmentSync: true,
         }
-      );
+      ).withSchedulePlan(plans.get(dataId)?.plan);
 
       if (!updatedData) {
-        return res.status(404).json({ message: "Data not found" });
+        return res.status(preflight ? 409 : 404).json({
+          message: preflight ? "This schedule changed while you were editing. Reopen it and try again." : "Data not found",
+        });
       }
 
       const rowSync = updatedData.$locals?.deferredAssignmentSync;
@@ -784,6 +687,7 @@ const updateData = async (req, res) => {
     });
 
   } catch (error) {
+    if (getScheduleError(error, res)) return;
     console.error("Update Error:", error);
     return res.status(500).json({ message: "Failed to update data." });
   }
@@ -923,7 +827,7 @@ const getConnections = async (req, res) => {
 };
 const LIST_PAGE_FLIGHT_FIELDS = [
   "date", "day", "flight", "depStn", "arrStn", "sector", "variant", "acftType", "rotationNumber",
-  "std", "sta", "bt", "domIntl", "userTag1", "userTag2", "category", "importWarnings", "aircraft.registration",
+  "std", "sta", "arrivalDate", "arrivalDayOffset", "departureUtc", "arrivalUtc", "bt", "domIntl", "userTag1", "userTag2", "category", "importWarnings", "aircraft.registration",
   "fh", "bh", "seats", "pax", "dist", "ask", "rsk", "rpk", "cargoAtk", "cargoRtk", "CargoCapT", "CargoT",
 ].join(" ");
 
@@ -983,7 +887,7 @@ const getListPageData = async (req, res) => {
       .lean();
 
     return res.json({
-      flights: (flights || []).map(withActualsReferenceData)
+      flights: (flights || []).map((row) => withActualsReferenceData({ ...row, ...flightTrafficMetrics(row) }))
     });
 
   } catch (error) {
@@ -1190,6 +1094,7 @@ const getViewData = async (req, res) => {
 };
 
 module.exports = {
+  previewSchedule,
   AddData,
   AddDataFromRotations,
   getData,

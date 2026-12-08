@@ -11,7 +11,7 @@ const userLogin = require("../controller/userLogin");
 var bodyParser = require("body-parser");
 const { verify } = require("crypto");
 const crypto = require("crypto");
-const { importUser } = require("../controller/upload.controller");
+const { importUser, getImportJob } = require("../controller/upload.controller");
 
 user.use(bodyParser.urlencoded({ extended: true }));
 var jsonParser = bodyParser.json();
@@ -80,6 +80,8 @@ user.post(
   upload.single("file", { keepFile: true }),
   importUser
 );
+user.post("/schedule/preview", jsonParser, ...featureAccess(["network", "rotations"], "edit"), dataController.previewSchedule);
+user.get("/importUser/:jobId", ...featureAccess("network", "edit"), getImportJob);
 user.post("/add-Data", jsonParser, ...featureAccess("network", "edit"), dataController.AddData);
 user.get("/get-data", ...featureAccess(SUPPORTING_PAGE_READ_ACCESS.networkData), dataController.getData);
 user.get("/downloadFLGTs", ...featureAccess("flgts"), dataController.downloadExpenses);

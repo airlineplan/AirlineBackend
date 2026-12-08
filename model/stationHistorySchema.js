@@ -9,9 +9,8 @@ const stationHistorySchema = new mongoose.Schema({
     },
     stdtz: {
         type: String,
-        required: true,
-        default: "UTC+0:00",
     },
+    ianaTimeZone: { type: String, trim: true },
     dsttz: {
         type: String,
         required: true,

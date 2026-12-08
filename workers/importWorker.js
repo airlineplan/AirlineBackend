@@ -1,7 +1,7 @@
 require("dotenv").config();
 require("../config/dns");
 
-const { workerData, parentPort } = require("worker_threads");
+const { workerData } = require("worker_threads");
 const { connectDatabase } = require("../config/db");
 const mongoose = require("mongoose");
 const xlsx = require("xlsx");
@@ -11,7 +11,9 @@ const moment = require("moment");
 const Data = require("../model/dataSchema");
 const Sector = require("../model/sectorSchema");
 const ImportJob = require("../model/ImportJob");
-const Station = require("../model/stationSchema");
+const { buildPlannedFlight, loadStations, prepareSchedule, runPlannedWrites, scheduleIdentity, writePlannedFlights } = require("../services/plannedSchedule");
+const Flight = require("../model/flight");
+const { ScheduleValidationError } = require("../utils/scheduleTimes");
 
 const CHUNK_SIZE = 1000;
 
@@ -29,69 +31,65 @@ const CHUNK_SIZE = 1000;
         const rows = xlsx.utils.sheet_to_json(sheet);
 
         await ImportJob.findByIdAndUpdate(jobId, { totalRows: rows.length });
+        const stations = await loadStations(userId);
+        const existingSchedules = await Data.find({ userId }).select("scheduleKey flight depStn arrStn std bt variant effFromDt effToDt dow").lean();
+        const knownSchedules = new Set(existingSchedules.map((row) => row.scheduleKey ?? scheduleIdentity(row)));
+        const flightLimit = Number(process.env.FLIGHT_LIMIT) || 100_000;
+        let occurrenceCount = await Flight.countDocuments({ userId });
+        const errors = [];
 
         for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
             const chunk = rows.slice(i, i + CHUNK_SIZE);
             console.log(`🔄 Processing chunk ${i} - ${i + chunk.length}`);
 
-            try {
-                const dataBulk = [];
-                const sectorBulk = [];
-                const dataDocsForFlights = [];
+            const dataBulk = [];
+            const sectorBulk = [];
+            const flightRows = [];
+            let failureCount = 0;
 
-                // 🛫 1. OPTIMIZED: Fetch all taxi times for this chunk in ONE query
-                const uniqueStations = [...new Set(chunk.flatMap(row => [row["Dep Stn"], row["Arr Stn"]]).filter(Boolean))];
-                const stationsDB = await Station.find({ stationName: { $in: uniqueStations }, userId });
+            for (const [index, row] of chunk.entries()) {
+                const dataId = new mongoose.Types.ObjectId();
+                const processed = processExcelRow(row);
+                let plan;
+                try {
+                    plan = prepareSchedule(processed, stations, { sta: processed.sta });
+                    if (knownSchedules.has(plan.fields.scheduleKey)) throw new ScheduleValidationError("Schedule already exists.");
+                    if (occurrenceCount + plan.occurrences.length > flightLimit) {
+                        throw new ScheduleValidationError(`This upload exceeds the flight limit of ${flightLimit}.`);
+                    }
+                } catch (error) {
+                    if (!(error instanceof ScheduleValidationError)) throw error;
+                    failureCount++;
+                    if (errors.length < 10) errors.push(`Row ${i + index + 2}: ${error.message}`);
+                    continue;
+                }
+                knownSchedules.add(plan.fields.scheduleKey);
+                occurrenceCount += plan.occurrences.length;
 
-                const taxiTimes = {};
-                stationsDB.forEach(stn => {
-                    taxiTimes[stn.stationName] = {
-                        out: timeStrToMinutes(stn.avgTaxiOutTime || "00:00"),
-                        in: timeStrToMinutes(stn.avgTaxiInTime || "00:00")
-                    };
-                });
-
-                for (const row of chunk) {
-                    const dataId = new mongoose.Types.ObjectId();
-                    const processed = processExcelRow(row);
-
-                    if (!validateRow(processed)) continue;
-
-                    // 🧮 2. Calculate BH and FH in memory
-                    const btMins = timeStrToMinutes(processed.bt);
-                    const taxiOutMins = taxiTimes[processed.depStn] ? taxiTimes[processed.depStn].out : 0;
-                    const taxiInMins = taxiTimes[processed.arrStn] ? taxiTimes[processed.arrStn].in : 0;
-
-                    let fhMins = btMins - taxiOutMins - taxiInMins;
-                    if (fhMins < 0) fhMins = 0;
-
-                    const bhDecimal = btMins / 60;
-                    const fhDecimal = fhMins / 60;
-                    const ft = formatMinutesAsHHMM(fhMins);
-
-                    const dataDoc = {
-                        _id: dataId,
-                        ...processed,
-                        userId,
-                        isScheduled: true,
-                        domINTL: processed.domINTL?.toLowerCase() || "",
-                        // Pass computed values to the flight generator
-                        bh: bhDecimal,
-                        fh: fhDecimal,
-                        ft
-                    };
+                const { bh, fh, ft } = plan.hours;
+                const sectorId = new mongoose.Types.ObjectId();
+                Object.assign(processed, plan.fields);
+                const dataDoc = {
+                    _id: dataId,
+                    ...processed,
+                    userId,
+                    isScheduled: true,
+                    domINTL: String(processed.domINTL ?? "").toLowerCase(),
+                };
 
                     dataBulk.push({ insertOne: { document: dataDoc } });
 
                     sectorBulk.push({
                         insertOne: {
                             document: {
+                                _id: sectorId,
                                 sector1: processed.depStn,
                                 sector2: processed.arrStn,
                                 variant: processed.variant,
                                 acftType: processed.acftType,
                                 bt: processed.bt,
                                 sta: processed.sta,
+                                arrivalDayOffset: processed.arrivalDayOffset,
                                 dow: processed.dow,
                                 flight: processed.flight,
                                 sourceSerialNo: processed.sourceSerialNo,
@@ -115,34 +113,31 @@ const CHUNK_SIZE = 1000;
                                 beyond2: processed.beyond2,
                                 behind1: processed.behind1,
                                 behind2: processed.behind2,
-                                bh: bhDecimal,
-                                fh: fhDecimal,
+                                bh,
+                                fh,
                                 ft
                             }
                         }
                     });
 
-                    dataDocsForFlights.push(dataDoc);
+                for (const occurrence of plan.occurrences) {
+                    flightRows.push(buildPlannedFlight({ ...dataDoc, sectorId }, occurrence, plan.hours));
                 }
-
-                if (dataBulk.length) {
-                    await Data.bulkWrite(dataBulk, { ordered: false });
-                    await Sector.bulkWrite(sectorBulk, { ordered: false });
-
-                    // 3. Update Station Frequencies 
-                    await updateStationsBulk(dataDocsForFlights, userId);
-
-                    // 4. Generate Flights
-                    await generateFlightsBulk(dataDocsForFlights);
-                }
-
-                await ImportJob.findByIdAndUpdate(jobId, {
-                    $inc: { processedRows: chunk.length, successRows: dataBulk.length },
-                });
-
-            } catch (error) {
-                console.error("❌ Chunk Error:", error.message);
             }
+
+            if (dataBulk.length) {
+                await runPlannedWrites(async (session) => {
+                    await Data.bulkWrite(dataBulk, { ordered: false, session });
+                    await Sector.bulkWrite(sectorBulk, { ordered: false, session });
+                    await writePlannedFlights(flightRows, { session });
+                    await updateStationsBulk(dataBulk.map(({ insertOne }) => insertOne.document), stations, userId, session);
+                });
+            }
+
+            await ImportJob.findByIdAndUpdate(jobId, {
+                $inc: { processedRows: chunk.length, successRows: dataBulk.length, failedRows: failureCount },
+                ...(errors.length ? { $set: { error: errors.join(" | ") } } : {}),
+            });
         }
 
         await ImportJob.findByIdAndUpdate(jobId, { status: "completed" });
@@ -157,24 +152,6 @@ const CHUNK_SIZE = 1000;
 })();
 
 // --- HELPERS ---
-
-function timeStrToMinutes(timeStr) {
-    if (!timeStr) return 0;
-    const parts = String(timeStr).split(':');
-    if (parts.length === 2) {
-        const hours = parseInt(parts[0], 10) || 0;
-        const minutes = parseInt(parts[1], 10) || 0;
-        return (hours * 60) + minutes;
-    }
-    return parseFloat(timeStr) * 60 || 0;
-}
-
-function formatMinutesAsHHMM(minutesValue) {
-    const safeMinutes = Math.max(0, Math.round(Number(minutesValue) || 0));
-    const hours = Math.floor(safeMinutes / 60);
-    const minutes = safeMinutes % 60;
-    return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
-}
 
 function parseExcelTime(excelTime) {
     if (excelTime === undefined || excelTime === null) return "";
@@ -242,15 +219,6 @@ function parseOptionalNumber(value) {
     return Number.isFinite(parsed) ? parsed : null;
 }
 
-function validateRow(row) {
-    const flight = String(row.flight ?? "").trim();
-    const validFlight = /^(?=.{1,8}$)(?=.*[a-zA-Z0-9])[a-zA-Z0-9 ]+$/.test(flight);
-
-    return validFlight
-        && /^[a-zA-Z0-9]{1,4}$/.test(row.depStn)
-        && /^[a-zA-Z0-9]{1,4}$/.test(row.arrStn);
-}
-
 function processExcelRow(row) {
     return {
         sourceSerialNo: parseOptionalNumber(row["S.No"] ?? row["S No"] ?? row["SNo"] ?? row["Serial No"]),
@@ -282,7 +250,7 @@ function processExcelRow(row) {
     };
 }
 
-async function updateStationsBulk(dataDocs, userId) {
+async function updateStationsBulk(dataDocs, stations, userId, session) {
     const stationCountMap = {};
 
     for (const doc of dataDocs) {
@@ -293,113 +261,16 @@ async function updateStationsBulk(dataDocs, userId) {
 
     const bulkOps = Object.keys(stationCountMap).map(stationName => ({
         updateOne: {
-            filter: { stationName, userId },
+            filter: { _id: stations.get(stationName)._id, userId },
             update: {
                 $inc: { freq: stationCountMap[stationName] },
-                $setOnInsert: {
-                    avgTaxiOutTime: "00:00",
-                    avgTaxiInTime: "00:00",
-                    stdtz: "UTC+0:00",
-                    dsttz: "UTC+0:00",
-                    ddMinCT: "1:30",
-                    ddMaxCT: "7:00",
-                    dInMinCT: "2:00",
-                    dInMaxCT: "7:00",
-                    inDMinCT: "2:00",
-                    inDMaxCT: "7:00",
-                    inInMinDT: "2:00",
-                    inInMaxDT: "7:00",
-                    nextDSTStart: "",
-                    nextDSTEnd: ""
-                }
             },
-            upsert: true
+            upsert: false
         }
     }));
 
     if (bulkOps.length) {
-        await mongoose.model("Station").bulkWrite(bulkOps, { ordered: false });
+        await mongoose.model("Station").bulkWrite(bulkOps, { ordered: false, session });
         console.log("🏢 Stations updated successfully");
     }
-}
-
-async function generateFlightsBulk(dataDocs) {
-    const flightBulk = [];
-    
-    // Array to easily map JS getDay() to readable string if you prefer "Mon", "Tue", etc.
-    // If your airline users prefer numbers (1=Mon, 7=Sun), you can use String(currentDay) instead.
-    const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]; 
-
-    for (const doc of dataDocs) {
-        const startDate = toUtcDateOnly(doc.effFromDt);
-        const endDate = toUtcDateOnly(doc.effToDt);
-        if (!startDate || !endDate) continue;
-        const allowedDays = String(doc.dow).split("").map(Number);
-        let currentDate = new Date(startDate);
-
-        const paxCapacity = doc.paxCapacity || 0;
-        const CargoCapT = doc.CargoCapT || 0;
-        const gcd = doc.gcd || 0;
-        const paxLF = doc.paxLF || 0;
-        const cargoLF = doc.cargoLF || 0;
-
-        while (currentDate <= endDate) {
-            const jsDay = currentDate.getUTCDay();
-            const currentDay = jsDay === 0 ? 7 : jsDay;
-
-            if (allowedDays.includes(currentDay)) {
-                flightBulk.push({
-                    insertOne: {
-                        document: {
-                            date: new Date(currentDate),
-                            day: dayNames[jsDay],
-                            flight: doc.flight,
-                            depStn: doc.depStn,
-                            std: doc.std,
-                            bt: doc.bt,
-                            sta: doc.sta,
-                            arrStn: doc.arrStn,
-                            sector: `${doc.depStn}-${doc.arrStn}`,
-                            variant: doc.variant,
-                            domIntl: doc.domINTL,
-                            userId: doc.userId,
-                            networkId: doc._id,
-                            effFromDt: doc.effFromDt,
-                            effToDt: doc.effToDt,
-                            dow: doc.dow,
-                                userTag1: doc.userTag1,
-                                userTag2: doc.userTag2,
-                                remarks1: doc.remarks1,
-                                remarks2: doc.remarks2,
-                                sourceSerialNo: doc.sourceSerialNo,
-                                beyond1: doc.beyond1,
-                                beyond2: doc.beyond2,
-                                behind1: doc.behind1,
-                                behind2: doc.behind2,
-                                seats: paxCapacity,
-                            CargoCapT: CargoCapT,
-                            dist: gcd,
-                            pax: paxCapacity * (paxLF / 100),
-                            CargoT: CargoCapT * (cargoLF / 100),
-                            ask: paxCapacity * gcd,
-                            rsk: paxCapacity * (paxLF / 100) * gcd,
-                            cargoAtk: CargoCapT * gcd,
-                            cargoRtk: CargoCapT * (cargoLF / 100) * gcd,
-                            acftType: doc.acftType,
-                            bh: doc.bh,
-                            fh: doc.fh,
-                            ft: doc.ft,
-                            isComplete: true
-                        }
-                    }
-                });
-            }
-            currentDate.setUTCDate(currentDate.getUTCDate() + 1);
-        }
-    }
-
-    if (flightBulk.length) {
-        await mongoose.model("FLIGHT").bulkWrite(flightBulk, { ordered: false });
-    }
-    console.log(`✈ Flights generated: ${flightBulk.length}`);
 }

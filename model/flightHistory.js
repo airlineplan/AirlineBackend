@@ -26,6 +26,10 @@ const flightHistorySchema = new mongoose.Schema(
     sta: {
       type: String,
     },
+    arrivalDate: String,
+    arrivalDayOffset: Number,
+    departureUtc: Date,
+    arrivalUtc: Date,
     arrStn: {
       type: String,
     },

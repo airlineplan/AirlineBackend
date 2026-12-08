@@ -2,6 +2,7 @@ const path = require("path");
 const fs = require("fs");
 const { Worker } = require("worker_threads");
 const ImportJob = require("../model/ImportJob");
+const { isValidObjectId } = require("mongoose");
 
 // Each import worker loads a whole workbook and opens its own MongoDB
 // connection, so cap how many run at once and queue the rest.
@@ -97,6 +98,12 @@ const importUser = async (req, res) => {
   }
 };
 
-module.exports = {
-  importUser,
-};
+async function getImportJob(req, res) {
+  if (!isValidObjectId(req.params.jobId)) return res.status(400).json({ message: "Invalid schedule import job." });
+  const job = await ImportJob.findOne({ _id: req.params.jobId, userId: req.user.id })
+    .select("status totalRows processedRows successRows failedRows error").lean();
+  if (!job) return res.status(404).json({ message: "Schedule import job was not found." });
+  return res.json(job);
+}
+
+module.exports = { importUser, getImportJob };

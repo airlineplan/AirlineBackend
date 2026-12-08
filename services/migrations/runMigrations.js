@@ -75,6 +75,12 @@ const migrations = [
       }
     },
   },
+  {
+    id: "004-create-network-schedule-index",
+    run: async () => {
+      await mongoose.model("Data").createIndexes();
+    },
+  },
 ];
 
 const runMigrations = async () => {
